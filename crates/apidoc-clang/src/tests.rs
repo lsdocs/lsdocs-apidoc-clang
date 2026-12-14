@@ -502,7 +502,7 @@ fn assert_declares(
             {
                 "id": "apply",
                 "scope": "document",
-                "stage": "draft",
+                "stage": "edit",
                 "reads": applying,
                 "writes": [{"node": "*"}]
             }
