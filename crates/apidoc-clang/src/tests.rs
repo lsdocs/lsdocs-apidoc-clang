@@ -529,3 +529,30 @@ fn assert_declares(
     let prefixed: Vec<String> = roles.iter().map(|r| format!("{domain}:{r}")).collect();
     assert_eq!(names(&defines["roles"]), prefixed);
 }
+
+#[test]
+fn docs_lines_point_at_docs_text() {
+    for (language, path) in [(C, "include/geo/vec.h"), (CPP, "include/geo/shapes.hpp")] {
+        let found = extract(language, json!({"paths": [path]}));
+        let source = std::fs::read_to_string(root().join(path)).unwrap();
+        let mut mapped = 0;
+        for item in found.items.iter().flat_map(Item::walk) {
+            let Some(docs) = &item.docs else { continue };
+            if item.docs_lines.is_empty() {
+                continue;
+            }
+            mapped += 1;
+            assert_eq!(item.docs_lines.len(), docs.lines().count());
+            for (line, &at) in docs.lines().zip(&item.docs_lines) {
+                let at = at as usize;
+                assert_eq!(
+                    &source[at..at + line.len()],
+                    line,
+                    "{}",
+                    item.qualified(".")
+                );
+            }
+        }
+        assert!(mapped > 0, "{path}");
+    }
+}

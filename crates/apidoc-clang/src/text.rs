@@ -478,6 +478,51 @@ pub(crate) fn file_comment(source: &str) -> Option<String> {
     (!stripped.trim().is_empty()).then_some(stripped)
 }
 
+/// Where each line of `docs`, a doc comment's text (after [`strip`] and
+/// [`markdown`]), starts in the comment at `from..to` of `source`. Each
+/// line must be, in order, the stripped content of a comment line there;
+/// empty otherwise (a Doxygen command rewritten, say): the text isn't
+/// the source's.
+pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32> {
+    let Some(region) = source.get(from..to) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut at = from;
+    for line in region.split('\n') {
+        lines.push((at, line.strip_suffix('\r').unwrap_or(line)));
+        at += line.len() + 1;
+    }
+    let mut out = Vec::new();
+    let mut next = 0;
+    for want in docs.lines() {
+        let found = lines
+            .iter()
+            .enumerate()
+            .skip(next)
+            .find_map(|(k, &(at, line))| {
+                if strip(line).trim() != want.trim() {
+                    return None;
+                }
+                let column = if want.trim().is_empty() {
+                    line.len()
+                } else {
+                    line.find(want)?
+                };
+                Some((k, at + column))
+            });
+        let Some((k, offset)) = found else {
+            return Vec::new();
+        };
+        let Ok(offset) = u32::try_from(offset) else {
+            return Vec::new();
+        };
+        out.push(offset);
+        next = k + 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
