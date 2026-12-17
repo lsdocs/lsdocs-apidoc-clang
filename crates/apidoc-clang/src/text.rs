@@ -504,10 +504,14 @@ pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32
                 if strip(line).trim() != want.trim() {
                     return None;
                 }
+                // The content ends the line, before any `*/`: its text is the
+                // last match there (an earlier one may be the marker's `*`).
+                let end = line.trim_end();
+                let end = end.strip_suffix("*/").unwrap_or(end).trim_end();
                 let column = if want.trim().is_empty() {
                     line.len()
                 } else {
-                    line.find(want)?
+                    end.rfind(want.trim())?
                 };
                 Some((k, at + column))
             });
@@ -526,6 +530,16 @@ pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_skips_the_comment_marker() {
+        let source = "/**\n * Options:\n * * fast\n * * *\n */\n";
+        let found = place(source, 0, source.len(), "Options:\n* fast\n* *");
+        assert_eq!(found, [7, 19, 29]);
+        assert_eq!(&source[19..25], "* fast");
+        // A rule of stars: `find` would match the marker's `*` first.
+        assert_eq!(&source[29..32], "* *");
+    }
 
     #[test]
     fn comments() {
