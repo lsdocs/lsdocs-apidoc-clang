@@ -16,6 +16,10 @@ documentation (https://lsdocs.github.io, "apidoc-c and apidoc-cpp").
 
 ## Known limitations
 
+- Problems lsdocs finds in doc comments point into the header only for
+  comments whose lines the extractor passes on unchanged: comments with
+  Doxygen commands it rewrote, a file's `@file` comment and a comment
+  inherited from an overridden method are reported without a place.
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented

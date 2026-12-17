@@ -261,6 +261,32 @@ impl Walker<'_> {
         (!docs.trim().is_empty()).then_some(docs)
     }
 
+    /// Sets `item`'s docs to `entity`'s comment, with where its lines are
+    /// (when the comment is in this file, as libclang's range says).
+    fn set_docs(&self, item: &mut Item, entity: &Entity) {
+        item.docs = self.comment(entity);
+        item.docs_lines = item
+            .docs
+            .as_deref()
+            .map(|docs| self.comment_lines(entity, docs))
+            .unwrap_or_default();
+    }
+
+    fn comment_lines(&self, entity: &Entity, docs: &str) -> Vec<u32> {
+        let (Some(range), Some(raw)) = (entity.get_comment_range(), entity.get_comment()) else {
+            return Vec::new();
+        };
+        let from = range.get_start().get_file_location().offset as usize;
+        let to = range.get_end().get_file_location().offset as usize;
+        // The range is in this file only if it holds the comment.
+        match self.source.get(from..to) {
+            Some(text) if text.replace("\r\n", "\n") == raw.replace("\r\n", "\n") => {
+                text::place(self.source, from, to, docs)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn location(&self, entity: &Entity) -> Option<Location> {
         let location = entity.get_location()?.get_file_location();
         Some(Location {
@@ -303,7 +329,7 @@ impl Walker<'_> {
                     }
                     let mut item = Item::new(ItemKind::Namespace, full);
                     item.signature = Some(text_signature(format!("namespace {name}")));
-                    item.docs = self.comment(&child);
+                    self.set_docs(&mut item, &child);
                     item.location = self.location(&child);
                     if matches!(name.as_str(), "detail" | "details" | "internal" | "impl") {
                         item.visibility = Visibility::Private;
@@ -392,7 +418,7 @@ impl Walker<'_> {
     ) -> Item {
         let mut item = Item::new(kind, full);
         item.signature = sig.map(text_signature);
-        item.docs = self.comment(entity);
+        self.set_docs(&mut item, entity);
         item.location = self.location(entity);
         item.visibility = match entity.get_accessibility() {
             Some(Accessibility::Private) => Visibility::Private,
@@ -589,7 +615,7 @@ impl Walker<'_> {
                 };
                 item.signature = text::declaration(entity, Stop::Whole).map(text_signature);
                 if item.docs.is_none() {
-                    item.docs = self.comment(entity);
+                    self.set_docs(&mut item, entity);
                 }
                 item.location = self.location(entity);
                 return Some(item);
@@ -624,10 +650,20 @@ impl Walker<'_> {
         let mut full = path.to_vec();
         full.push(name);
         let mut item = self.item(entity, ItemKind::Macro, full, Some(sig));
-        if item.docs.is_none() {
-            item.docs = text::comment_above(self.source, line)
-                .map(|c| self.docs(&text::strip(&c)))
-                .filter(|d| !d.trim().is_empty());
+        if item.docs.is_none()
+            && let Some(raw) = text::comment_above(self.source, line)
+        {
+            let docs = self.docs(&text::strip(&raw));
+            if !docs.trim().is_empty() {
+                // The comment ends where the macro's line starts.
+                let end = line_start(self.source, line);
+                let first = raw.lines().next().unwrap_or_default();
+                item.docs_lines = self.source[..end]
+                    .rfind(first)
+                    .map(|from| text::place(self.source, from, end, &docs))
+                    .unwrap_or_default();
+                item.docs = Some(docs);
+            }
         }
         Some(item)
     }
@@ -686,4 +722,15 @@ fn push(items: &mut Vec<Item>, item: Item) {
         return;
     }
     items.push(item);
+}
+
+/// The byte offset where line `line` (from 1) of `source` starts.
+fn line_start(source: &str, line: u32) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    source
+        .match_indices('\n')
+        .nth(line as usize - 2)
+        .map_or(source.len(), |(at, _)| at + 1)
 }
