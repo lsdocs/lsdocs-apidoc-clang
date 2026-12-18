@@ -53,4 +53,12 @@ README.md lists its crates and what they do. Its known limitations and
 TODO are there too; keep them current.
 
 The tests need libclang (10 or later; `crates/apidoc-clang/README.md`
-says how to install it) and document `examples/clang-sample`.
+says how to install it) and document `examples/clang-sample`; the
+executables' test (`crates/apidoc-clang/tests/executable.rs`, `--version`)
+does not.
+
+`crates/apidoc-clang/src/bin` holds the `lsdocs-apidoc-c` and
+`lsdocs-apidoc-cpp` executables (released by `tag.yml`);
+`packaging/<executable>/pyproject.toml` is each one's PyPI package
+(maturin `bindings = "bin"`, `targets` naming the one binary; not a
+crate).

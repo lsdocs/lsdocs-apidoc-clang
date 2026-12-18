@@ -29,3 +29,100 @@ jobs:
       contents: read
     with:
       apt-packages: libclang-dev
+
+  # The lsdocs-apidoc-c and lsdocs-apidoc-cpp executables: their archives,
+  # wheels and npm packages (artifacts unused). No musl target (tag.yml
+  # says why).
+  exe:
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release-plz-')
+      && !github.event.pull_request.draft
+    uses: lsdocs/.github/.github/workflows/build-bin.yml@main
+    permissions:
+      contents: read
+    with:
+      package: lsdocs-apidoc-clang
+      binaries: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      targets: >-
+        ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin", "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+  exe-wheels-c:
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release-plz-')
+      && !github.event.pull_request.draft
+    uses: lsdocs/.github/.github/workflows/build-wheels.yml@main
+    permissions:
+      contents: read
+    with:
+      working-directory: packaging/lsdocs-apidoc-c
+      bindings: bin
+      artifact-prefix: lsdocs-apidoc-c-
+      targets: >-
+        ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin", "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+  exe-wheels-cpp:
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release-plz-')
+      && !github.event.pull_request.draft
+    uses: lsdocs/.github/.github/workflows/build-wheels.yml@main
+    permissions:
+      contents: read
+    with:
+      working-directory: packaging/lsdocs-apidoc-cpp
+      bindings: bin
+      artifact-prefix: lsdocs-apidoc-cpp-
+      targets: >-
+        ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin", "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+  # The version the executables' npm packages get: lsdocs-apidoc-clang's.
+  exe-version:
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release-plz-')
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/apidoc-clang/Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: version
+        run: >-
+          echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p'
+          crates/apidoc-clang/Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+  npm-exe-c:
+    needs: [exe-version, exe]
+    uses: lsdocs/.github/.github/workflows/build-npm-bin.yml@main
+    permissions:
+      contents: read
+    with:
+      binary: lsdocs-apidoc-c
+      npm-name: "@lsdocs/apidoc-c"
+      version: ${{ needs.exe-version.outputs.version }}
+      artifact-name: npm-packages-c
+
+  npm-exe-cpp:
+    needs: [exe-version, exe]
+    uses: lsdocs/.github/.github/workflows/build-npm-bin.yml@main
+    permissions:
+      contents: read
+    with:
+      binary: lsdocs-apidoc-cpp
+      npm-name: "@lsdocs/apidoc-cpp"
+      version: ${{ needs.exe-version.outputs.version }}
+      artifact-name: npm-packages-cpp

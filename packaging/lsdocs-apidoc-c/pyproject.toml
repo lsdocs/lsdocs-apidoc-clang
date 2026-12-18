@@ -1,0 +1,22 @@
+# The `lsdocs-apidoc-c` executable on PyPI: maturin's `bindings = "bin"`
+# puts the binary in the wheel (built by lsdocs/.github's build-wheels.yml
+# with `bindings: bin`). The crate has two executables; `targets` keeps
+# this wheel to one. Its version is the crate's.
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lsdocs-apidoc-c"
+description = "The lsdocs C API documentation plugin, as an executable (needs libclang)."
+license = "Apache-2.0 OR MIT"
+requires-python = ">=3.11"
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/lsdocs/lsdocs-apidoc-clang"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "../../crates/apidoc-clang/Cargo.toml"
+targets = [{ name = "lsdocs-apidoc-c", kind = "bin" }]
