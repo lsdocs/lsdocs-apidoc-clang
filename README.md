@@ -8,7 +8,10 @@ are plugins.
 `apidoc-cpp`): documents C and C++ headers with libclang, in the `c` and
 `cpp` domains, Doxygen comments as Markdown. libclang (10 or later) is
 loaded at run time; installing it on each platform is described in
-`crates/apidoc-clang/README.md`. `examples/clang-sample` is the header
+`crates/apidoc-clang/README.md`. The crate's executables,
+`lsdocs-apidoc-c` and `lsdocs-apidoc-cpp`, are the plugins on their own
+(`src/bin`; `crates/apidoc-clang/pyproject.toml` puts both in one PyPI
+package). `examples/clang-sample` is the header
 library its tests (and its API pages) document.
 
 The plugin's settings and output are described in the lsdocs
@@ -26,6 +29,9 @@ documentation (https://lsdocs.github.io, "apidoc-c and apidoc-cpp").
   overload's comment only.
 - Template specializations are left out.
 - Types in signatures are text, not links.
+- The executables have no prebuilt release for Linux with musl: a
+  static musl binary cannot load libclang (`cargo install` with a
+  dynamically linked musl works).
 
 ## TODO
 
