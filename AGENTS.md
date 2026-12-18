@@ -59,6 +59,5 @@ does not.
 
 `crates/apidoc-clang/src/bin` holds the `lsdocs-apidoc-c` and
 `lsdocs-apidoc-cpp` executables (released by `tag.yml`);
-`packaging/<executable>/pyproject.toml` is each one's PyPI package
-(maturin `bindings = "bin"`, `targets` naming the one binary; not a
-crate).
+`crates/apidoc-clang/pyproject.toml` puts both in PyPI's
+`lsdocs-apidoc-clang` (maturin `bindings = "bin"`).

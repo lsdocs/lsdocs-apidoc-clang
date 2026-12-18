@@ -3,9 +3,9 @@
 # `lsdocs-apidoc-clang/v*` tag builds the crate's two executables,
 # `lsdocs-apidoc-c` and `lsdocs-apidoc-cpp`: their archives (one per
 # target, holding both), attached to the release for cargo-binstall (see
-# crates/apidoc-clang/Cargo.toml), their wheels (PyPI, `lsdocs-apidoc-c`
-# and `lsdocs-apidoc-cpp`, from packaging/) and their npm packages
-# (`@lsdocs/apidoc-c`, `@lsdocs/apidoc-cpp` and one per platform each).
+# crates/apidoc-clang/Cargo.toml), and like it one package holding both
+# on PyPI (`lsdocs-apidoc-clang`, its wheels) and on npm
+# (`@lsdocs/apidoc-clang` and one package per platform).
 # Not for x86_64-unknown-linux-musl: a static musl binary cannot load
 # libclang (dlopen), which the executables load at run time.
 name: Tag
@@ -56,37 +56,23 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
-  # Each executable's wheels (`bindings: bin`), one PyPI package each.
-  wheels-c:
+  # The crate's wheels (`bindings: bin`): PyPI's lsdocs-apidoc-clang,
+  # holding both executables.
+  wheels:
     if: startsWith(github.ref_name, 'lsdocs-apidoc-clang/v')
     uses: lsdocs/.github/.github/workflows/build-wheels.yml@main
     permissions:
       contents: read
     with:
-      working-directory: packaging/lsdocs-apidoc-c
+      working-directory: crates/apidoc-clang
       bindings: bin
-      artifact-prefix: lsdocs-apidoc-c-
-      targets: >-
-        ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
-        "x86_64-apple-darwin", "aarch64-apple-darwin",
-        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
-
-  wheels-cpp:
-    if: startsWith(github.ref_name, 'lsdocs-apidoc-clang/v')
-    uses: lsdocs/.github/.github/workflows/build-wheels.yml@main
-    permissions:
-      contents: read
-    with:
-      working-directory: packaging/lsdocs-apidoc-cpp
-      bindings: bin
-      artifact-prefix: lsdocs-apidoc-cpp-
       targets: >-
         ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
         "x86_64-apple-darwin", "aarch64-apple-darwin",
         "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
   publish-pypi:
-    needs: [release, wheels-c, wheels-cpp]
+    needs: [release, wheels]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -95,14 +81,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "*wheels-*"
+          pattern: wheels-*
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "*sdist"
+          name: sdist
           path: dist
-          merge-multiple: true
       # Trusted publishing; files already on PyPI are skipped (safe to
       # re-run).
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -121,30 +106,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: echo "version=${TAG##*/v}" >> "$GITHUB_OUTPUT"
 
-  npm-exe-c:
+  # `@lsdocs/apidoc-clang` (both executables in its `bin`) and its
+  # platform packages.
+  npm-exe:
     needs: [node-version, exe]
     uses: lsdocs/.github/.github/workflows/build-npm-bin.yml@main
     permissions:
       contents: read
     with:
-      binary: lsdocs-apidoc-c
-      npm-name: "@lsdocs/apidoc-c"
+      binary: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      npm-name: "@lsdocs/apidoc-clang"
       version: ${{ needs.node-version.outputs.version }}
-      artifact-name: npm-packages-c
-
-  npm-exe-cpp:
-    needs: [node-version, exe]
-    uses: lsdocs/.github/.github/workflows/build-npm-bin.yml@main
-    permissions:
-      contents: read
-    with:
-      binary: lsdocs-apidoc-cpp
-      npm-name: "@lsdocs/apidoc-cpp"
-      version: ${{ needs.node-version.outputs.version }}
-      artifact-name: npm-packages-cpp
 
   publish-npm:
-    needs: [release, node-version, npm-exe-c, npm-exe-cpp]
+    needs: [release, node-version, npm-exe]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -153,9 +128,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: npm-packages-*
+          name: npm-packages
           path: packages
-          merge-multiple: true
       # npm 11.15 or later, for trusted publishing and `npm stage`.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -171,7 +145,7 @@ jobs:
       - name: Publish, platform packages first
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.node-version.outputs.version }}
+          MAIN: packages/lsdocs-apidoc-clang-${{ needs.node-version.outputs.version }}.tgz
         run: |
           if [ -n "$NPM_TOKEN" ]; then
             npm config set "//registry.npmjs.org/:_authToken" "$NPM_TOKEN"
@@ -193,14 +167,7 @@ jobs:
               "${cmd[@]}" "./$1"
             fi
           }
-          # The two main packages last.
-          mains=("packages/lsdocs-apidoc-c-$VERSION.tgz" "packages/lsdocs-apidoc-cpp-$VERSION.tgz")
           for pkg in packages/*.tgz; do
-            case " ${mains[*]} " in
-              *" $pkg "*) ;;
-              *) publish "$pkg" ;;
-            esac
+            [ "$pkg" = "$MAIN" ] || publish "$pkg"
           done
-          for pkg in "${mains[@]}"; do
-            publish "$pkg"
-          done
+          publish "$MAIN"

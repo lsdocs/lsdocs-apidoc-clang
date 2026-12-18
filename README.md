@@ -10,8 +10,8 @@ are plugins.
 loaded at run time; installing it on each platform is described in
 `crates/apidoc-clang/README.md`. The crate's executables,
 `lsdocs-apidoc-c` and `lsdocs-apidoc-cpp`, are the plugins on their own
-(`src/bin`; their PyPI packages are `packaging/lsdocs-apidoc-c` and
-`packaging/lsdocs-apidoc-cpp`). `examples/clang-sample` is the header
+(`src/bin`; `crates/apidoc-clang/pyproject.toml` puts both in one PyPI
+package). `examples/clang-sample` is the header
 library its tests (and its API pages) document.
 
 The plugin's settings and output are described in the lsdocs

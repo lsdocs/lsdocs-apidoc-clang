@@ -9,10 +9,9 @@ their options and their domains are in the lsdocs documentation
 
 lsdocs has the plugins built in. The `lsdocs-apidoc-c` and
 `lsdocs-apidoc-cpp` executables are the same plugins on their own, for a
-version other than the one built into lsdocs: install them with
-`cargo binstall lsdocs-apidoc-clang` (both), `pip install lsdocs-apidoc-c`
-/ `pip install lsdocs-apidoc-cpp`, or `npm install -g @lsdocs/apidoc-c` /
-`npm install -g @lsdocs/apidoc-cpp`, then use one in place of the
+version other than the one built into lsdocs. One package installs both:
+`cargo binstall lsdocs-apidoc-clang`, `pip install lsdocs-apidoc-clang` or
+`npm install -g @lsdocs/apidoc-clang`. Then use one in place of the
 built-in with
 
 ```toml
@@ -21,8 +20,9 @@ name = "cpp"
 command = ["lsdocs-apidoc-cpp", "run-plugin"]
 ```
 
-They have no commands. `--version` prints the plugin's version and
-protocol version.
+or, without installing, `command = ["uvx", "--from", "lsdocs-apidoc-clang", "lsdocs-apidoc-cpp", "run-plugin"]`
+(the package is not named like the executables). They have no commands.
+`--version` prints the plugin's version and protocol version.
 
 At run time they need libclang (10 or later), found as described below;
 the executables do not include it. `--version` does not load it, so a
