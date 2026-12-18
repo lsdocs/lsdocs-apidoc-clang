@@ -3,7 +3,7 @@
 lsdocs plugins documenting C and C++ APIs from their headers, with
 libclang: the `apidoc-c` and `apidoc-cpp` builtins. What they document,
 their options and their domains are in the lsdocs documentation
-(`docs/content/plugins/index.md`).
+(https://lsdocs.github.io/plugins/#apidoc-c-and-apidoc-cpp).
 
 ## The executables
 
@@ -94,7 +94,4 @@ what a compiler would need in the `args` option (`-I...`,
 `-isysroot ...`, `--target=...`); unparsed declarations are reported as
 warnings.
 
-## Tests
-
-The tests document the sample library in `examples/clang-sample` (which
-the docs site documents too), so they need libclang as above.
+Source: https://github.com/lsdocs/lsdocs-apidoc-clang. License: Apache-2.0 OR MIT.
