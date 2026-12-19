@@ -1,14 +1,13 @@
-# The `lsdocs-apidoc-c` and `lsdocs-apidoc-cpp` executables on PyPI, in one
-# package as cargo-binstall installs them: maturin's `bindings = "bin"`
-# puts the crate's binaries in the wheel (built by lsdocs/.github's
-# build-wheels.yml with `bindings: bin`).
+# The `lsdocs-apidoc-clang` executable on PyPI, as cargo-binstall installs
+# it: maturin's `bindings = "bin"` puts the crate's binary in the wheel
+# (built by lsdocs/.github's build-wheels.yml with `bindings: bin`).
 [build-system]
 requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
 name = "lsdocs-apidoc-clang"
-description = "The lsdocs C and C++ API documentation plugins, as executables (need libclang)."
+description = "The lsdocs C and C++ API documentation plugin, as an executable (needs libclang)."
 readme = "README.md"
 license = "Apache-2.0 OR MIT"
 requires-python = ">=3.11"

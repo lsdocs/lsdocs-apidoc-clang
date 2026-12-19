@@ -4,18 +4,21 @@ Part of [lsdocs](https://github.com/lsdocs), a documentation processor
 built on an LSP-style protocol, whose parsers, transformers and renderers
 are plugins.
 
-`crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtins `apidoc-c` and
-`apidoc-cpp`): documents C and C++ headers with libclang, in the `c` and
-`cpp` domains, Doxygen comments as Markdown. libclang (10 or later) is
+`crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtin `apidoc-clang`):
+documents C and C++ headers with libclang, one plugin for both
+languages: each header in its language (by its extension, or a setting),
+its items in the `c` or `cpp` domain, Doxygen comments as Markdown. C++
+references the `cpp` domain lacks fall back to `c`, and items in
+`extern "C"` blocks are `c` targets too. libclang (10 or later) is
 loaded at run time; installing it on each platform is described in
-`crates/apidoc-clang/README.md`. The crate's executables,
-`lsdocs-apidoc-c` and `lsdocs-apidoc-cpp`, are the plugins on their own
-(`src/bin`; `crates/apidoc-clang/pyproject.toml` puts both in one PyPI
-package). `examples/clang-sample` is the header
-library its tests (and its API pages) document.
+`crates/apidoc-clang/README.md`. The crate's executable,
+`lsdocs-apidoc-clang`, is the plugin on its own (`src/bin`;
+`crates/apidoc-clang/pyproject.toml` puts it in a PyPI package).
+`examples/clang-sample` is the header library its tests (and its API
+pages) document.
 
 The plugin's settings and output are described in the lsdocs
-documentation (https://lsdocs.github.io, "apidoc-c and apidoc-cpp").
+documentation (https://lsdocs.github.io, "apidoc-clang").
 
 ## Known limitations
 
@@ -28,8 +31,16 @@ documentation (https://lsdocs.github.io, "apidoc-c and apidoc-cpp").
 - Overloads are one item: every signature, but the first documented
   overload's comment only.
 - Template specializations are left out.
+- In a directory of `paths`, only files whose extension `extensions`
+  (or the defaults) maps are documented: files with no extension cannot
+  be, and an entry's `language` does not add unmapped ones (list such a
+  file on its own, with a `language`).
+- A reference to a header by its name (`` {c:obj}`point.h` ``) is not
+  resolved by the plugin: its index splits names at `.`.
+- A conversion function (`operator bool`) has no auto directive: its
+  name holds a space, which a directive's argument cannot.
 - Types in signatures are text, not links.
-- The executables have no prebuilt release for Linux with musl: a
+- The executable has no prebuilt release for Linux with musl: a
   static musl binary cannot load libclang (`cargo install` with a
   dynamically linked musl works).
 
@@ -38,5 +49,5 @@ documentation (https://lsdocs.github.io, "apidoc-c and apidoc-cpp").
 - [ ] C++20 concepts, specializations, per-overload comments, linked
       types.
 - [ ] Objective-C (and Objective-C++): libclang parses them too; an
-      `apidoc-objc` with an `objc` domain (classes, protocols,
-      categories, methods by selector) would fit the same crate.
+      `objc` domain (classes, protocols, categories, methods by
+      selector) would join `c` and `cpp` in the plugin.
