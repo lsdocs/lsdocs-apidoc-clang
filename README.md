@@ -31,10 +31,14 @@ documentation (https://lsdocs.github.io, "apidoc-clang").
 - Overloads are one item: every signature, but the first documented
   overload's comment only.
 - Template specializations are left out.
-- A header's page and an item named like it (`point.h` and
-  `struct point`) have the same anchor (`c.point`).
-- Files with no extension in a directory of `paths` are not documented
-  (`extensions` cannot map them).
+- In a directory of `paths`, only files whose extension `extensions`
+  (or the defaults) maps are documented: files with no extension cannot
+  be, and an entry's `language` does not add unmapped ones (list such a
+  file on its own, with a `language`).
+- A reference to a header by its name (`` {c:obj}`point.h` ``) is not
+  resolved by the plugin: its index splits names at `.`.
+- A conversion function (`operator bool`) has no auto directive: its
+  name holds a space, which a directive's argument cannot.
 - Types in signatures are text, not links.
 - The executable has no prebuilt release for Linux with musl: a
   static musl binary cannot load libclang (`cargo install` with a

@@ -192,6 +192,11 @@ impl Settings {
     }
 }
 
+/// Extensions of files that look like headers (included sources,
+/// module interfaces) but have no default language: a directory walk
+/// reports them, as it skips them, so `extensions` can map them.
+const HEADER_LIKE: &[&str] = &["inl", "inc", "ixx", "cppm", "tcc", "txx", "icc"];
+
 /// A file's extension, without the dot (empty if none).
 fn extension(path: &Path) -> &str {
     path.file_name()
@@ -232,6 +237,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
     let mut found = Found::default();
     let mut headers: Vec<Header> = Vec::new();
     let mut include_dirs: Vec<PathBuf> = Vec::new();
+    // Skipped files, by extension, to warn about.
+    let mut unmapped: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
     for (entry, _) in &settings.entries {
         let path = entry.path();
         let name = entry.module();
@@ -242,24 +249,37 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
             walk(&full, "", &mut files);
             files.sort();
             for rel in files {
-                let stem = rel.rsplit_once('.').map_or(rel.as_str(), |(s, _)| s);
+                let shown = format!("{}/{rel}", path.trim_end_matches(['/', '\\']));
+                // Only files whose extension maps to a language are
+                // headers; header-like ones that do not are reported.
+                if settings.by_extension(extension(Path::new(&rel))).is_none() {
+                    let ext = extension(Path::new(&rel));
+                    if HEADER_LIKE.contains(&ext) {
+                        unmapped
+                            .entry(ext.to_owned())
+                            .or_default()
+                            .push((shown, full.join(&rel)));
+                    }
+                    continue;
+                }
                 headers.push(Header {
                     full: full.join(&rel),
-                    shown: format!("{}/{rel}", path.trim_end_matches(['/', '\\'])),
+                    shown,
+                    // Named by its file, extension and all: a header
+                    // `geo.hpp` and a namespace `geo` are two pages.
                     module: match name {
-                        Some(prefix) => format!("{prefix}/{stem}"),
-                        None => stem.to_owned(),
+                        Some(prefix) => format!("{prefix}/{rel}"),
+                        None => rel.clone(),
                     },
                     include: rel.clone(),
                 });
             }
         } else if full.is_file() {
             let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
             headers.push(Header {
                 full,
                 shown: path.replace('\\', "/"),
-                module: name.unwrap_or(stem).to_owned(),
+                module: name.unwrap_or(file).to_owned(),
                 include: file.to_owned(),
             });
         } else {
@@ -269,9 +289,9 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
         }
     }
     // Each header once (the first entry naming it names its page), in its
-    // language; the others skipped, by extension.
+    // language; a listed file with none skipped, by extension.
     let mut documented: HashSet<PathBuf> = HashSet::new();
-    let mut unmapped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut found_files: HashSet<PathBuf> = HashSet::new();
     let mut seen = HashSet::new();
     for header in headers {
         if !documented.insert(header.full.clone()) {
@@ -281,7 +301,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
             unmapped
                 .entry(extension(&header.full).to_owned())
                 .or_default()
-                .push(header.shown);
+                .push((header.shown, header.full));
             continue;
         };
         let source = match std::fs::read_to_string(&header.full) {
@@ -294,6 +314,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
             }
         };
         found.files.push(header.shown.clone());
+        found_files.insert(header.full.clone());
         let tu = match index
             .parser(&header.full)
             .arguments(&settings.arguments(lang, &include_dirs))
@@ -348,6 +369,16 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
         found.items.push(item);
     }
     for (extension, files) in unmapped {
+        // A file a later entry documents (with its `language`) is not
+        // skipped.
+        let files: Vec<String> = files
+            .into_iter()
+            .filter(|(_, full)| !found_files.contains(full))
+            .map(|(shown, _)| shown)
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
         let what = if extension.is_empty() {
             "has no extension".to_owned()
         } else {
@@ -410,7 +441,8 @@ fn merge(items: &mut Vec<Item>, item: Item) {
 }
 
 /// Collects the files below `dir` (as paths in it), dotfiles aside, and
-/// files with no extension (`README`, `Makefile`).
+/// files with no extension (`README`, `Makefile`); which of them are
+/// headers is the caller's to say, by extension.
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -515,15 +547,15 @@ impl Walker<'_> {
             }
             match child.get_kind() {
                 EntityKind::LinkageSpec => {
-                    // `extern "C"` in C++: its items have C linkage (an
-                    // inner `extern "C++"` aside).
-                    let c = self.lang == Lang::Cpp && c_linkage(&child);
-                    for mut item in self.members(&child, path, in_record) {
-                        if c && item.kind != ItemKind::Namespace {
-                            item.extra
-                                .entry("linkage".to_owned())
-                                .or_insert_with(|| "C".to_owned());
-                        }
+                    // `extern "C"` in C++: its items have C linkage, in
+                    // its namespaces too; an inner `extern "C++"`'s items
+                    // have C++ linkage (marked first, so they stay so).
+                    let linkage = (self.lang == Lang::Cpp).then(|| linkage(&child)).flatten();
+                    let mut items = self.members(&child, path, in_record);
+                    if let Some(linkage) = linkage {
+                        mark_linkage(&mut items, linkage);
+                    }
+                    for item in items {
                         merge(&mut out, item);
                     }
                 }
@@ -732,6 +764,11 @@ impl Walker<'_> {
                 full.push(name);
                 let sig = text::declaration(c, Stop::Whole);
                 let mut item = self.item(c, kind.clone(), full, sig);
+                // An anonymous enum's enumerator is a constant of its scope,
+                // still an enumerator to directives and roles.
+                if kind == ItemKind::Constant {
+                    item.construct = Some("enumerator".to_owned());
+                }
                 item.value = c.get_enum_constant_value().map(|(v, _)| v.to_string());
                 Some(item)
             })
@@ -755,7 +792,12 @@ impl Walker<'_> {
         let mut full = path.to_vec();
         full.push(name);
         let sig = text::declaration(entity, Stop::Function);
+        // Methods, constructors, destructors and conversion functions are
+        // functions to directives and roles.
+        let construct =
+            matches!(kind, ItemKind::Method | ItemKind::Constructor).then(|| "function".to_owned());
         let mut item = self.item(entity, kind, full, sig);
+        item.construct = construct;
         // An override says what it overrides, unless it says more.
         if item.docs.is_none() {
             item.docs = entity
@@ -786,7 +828,10 @@ impl Walker<'_> {
         let mut full = path.to_vec();
         full.push(name);
         let sig = text::declaration(entity, Stop::Whole).map(|s| text::cut(&s));
+        // A constant is a variable to directives and roles.
+        let construct = (kind == ItemKind::Constant).then(|| "variable".to_owned());
         let mut item = self.item(entity, kind, full, sig);
+        item.construct = construct;
         item.ty = ty.map(|t| t.get_display_name());
         Some(item)
     }
@@ -912,14 +957,30 @@ fn scoped_enum(entity: &Entity) -> Option<&'static str> {
     }
 }
 
-/// Whether a linkage specification is `extern "C"`.
-fn c_linkage(entity: &Entity) -> bool {
-    entity.get_range().is_some_and(|range| {
-        range
-            .tokenize()
-            .get(1)
-            .is_some_and(|t| t.get_spelling() == "\"C\"")
-    })
+/// The linkage a linkage specification names: `C` (`extern "C"`) or
+/// `C++` (`extern "C++"`).
+fn linkage(entity: &Entity) -> Option<&'static str> {
+    let tokens = entity.get_range()?.tokenize();
+    match tokens.get(1)?.get_spelling().as_str() {
+        "\"C\"" => Some("C"),
+        "\"C++\"" => Some("C++"),
+        _ => None,
+    }
+}
+
+/// Marks `items` (not namespaces, but the items in them, at any depth)
+/// as having `linkage`, unless an inner block marked them already.
+/// Members of records are not marked.
+fn mark_linkage(items: &mut [Item], linkage: &str) {
+    for item in items {
+        if item.kind == ItemKind::Namespace {
+            mark_linkage(&mut item.members, linkage);
+        } else {
+            item.extra
+                .entry("linkage".to_owned())
+                .or_insert_with(|| linkage.to_owned());
+        }
+    }
 }
 
 /// Whether a record or enum is written without a name (`struct {`).

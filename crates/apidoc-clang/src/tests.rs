@@ -146,7 +146,7 @@ fn extracts_c() {
     assert_eq!(found.files, ["include/geo/vec.h"]);
     let items = &found.items;
     let header = &items[0];
-    assert_eq!(header.path, ["vec"]);
+    assert_eq!(header.path, ["vec.h"]);
     assert_eq!(header.domain.as_deref(), Some("c"));
     assert_eq!(header.construct.as_deref(), Some("header"));
     assert_eq!(Lang::C.signature(header), "#include \"vec.h\"");
@@ -231,8 +231,8 @@ fn extracts_cpp() {
     assert_eq!(
         headers,
         [
-            ("geo/shapes".to_owned(), Some("cpp")),
-            ("geo/vec".to_owned(), Some("c"))
+            ("geo/shapes.hpp".to_owned(), Some("cpp")),
+            ("geo/vec.h".to_owned(), Some("c"))
         ]
     );
     assert_eq!(found.files, ["include/geo/shapes.hpp", "include/geo/vec.h"]);
@@ -424,20 +424,18 @@ async fn documents_headers_with_references() {
     for (doc, diagnostics) in &out.documents {
         assert!(diagnostics.is_empty(), "{}: {diagnostics:?}", doc.source);
     }
-    let sources: Vec<&str> = out
-        .documents
-        .iter()
-        .map(|(d, _)| d.source.as_str())
+    // The C++ pages (whether the empty `c` domain has an index page is
+    // the framework's to say); `detail` is private: no page.
+    let cpp: Vec<&str> = sources(&out)
+        .into_iter()
+        .filter(|s| !s.starts_with("api/c/"))
         .collect();
     assert_eq!(
-        sources,
+        cpp,
         [
             "guide.md",
-            // Each domain has an index page, if empty.
-            "api/c/index.md",
             "api/cpp/index.md",
-            "api/cpp/shapes.md",
-            // `detail` is private: no page.
+            "api/cpp/shapes.hpp.md",
             "api/cpp/geo.md"
         ]
     );
@@ -453,7 +451,11 @@ async fn documents_headers_with_references() {
     assert!(guide.descendants().any(
         |n| matches!(n, Node::CodeBlock(c) if c.value == "struct Point" && c.language.as_deref() == Some("cpp"))
     ));
-    let (geo, _) = &out.documents[4];
+    let (geo, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "api/cpp/geo.md")
+        .unwrap();
     let all = links(&geo.children);
     assert!(
         all.contains(&"Circle -> #cpp.geo.Circle".to_owned()),
@@ -638,9 +640,9 @@ async fn names_carry_no_header() {
     let out = build(&dir.0, json!({"paths": ["mylib"]}), &[]).await;
     let all = targets(&out);
     for expected in [
-        "c header foo -> api/c/foo.md#c.foo",
-        "c function add -> api/c/foo.md#c.add",
-        "cpp header bar -> api/cpp/bar.md#cpp.bar",
+        "c header foo.h -> api/c/foo.h.md#c.foo.h",
+        "c function add -> api/c/foo.h.md#c.add",
+        "cpp header bar.hpp -> api/cpp/bar.hpp.md#cpp.bar.hpp",
         "cpp namespace ns -> api/cpp/ns.md#cpp.ns",
         "cpp function ns::f -> api/cpp/ns.md#cpp.ns.f",
     ] {
@@ -781,11 +783,11 @@ async fn cpp_ref_reaches_c_function() {
     let (page, diagnostics) = out
         .documents
         .iter()
-        .find(|(d, _)| d.source == "api/cpp/use.md")
+        .find(|(d, _)| d.source == "api/cpp/use.hpp.md")
         .unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert!(
-        links(&page.children).contains(&"add -> ../c/math.md#c.add".to_owned()),
+        links(&page.children).contains(&"add -> ../c/math.h.md#c.add".to_owned()),
         "{:?}",
         links(&page.children)
     );
@@ -811,8 +813,8 @@ async fn extern_c_is_a_c_target() {
     let out = build(&dir.0, json!({"paths": ["lib.hpp"]}), &[]).await;
     let all = targets(&out);
     for expected in [
-        "cpp function add -> api/cpp/lib.md#cpp.add",
-        "c function add -> api/cpp/lib.md#cpp.add",
+        "cpp function add -> api/cpp/lib.hpp.md#cpp.add",
+        "c function add -> api/cpp/lib.hpp.md#cpp.add",
     ] {
         assert!(all.contains(&expected.to_owned()), "{expected}: {all:?}");
     }
@@ -840,9 +842,9 @@ async fn scoped_enum_construct() {
     let out = build(&dir.0, json!({"paths": ["e.hpp"]}), &[]).await;
     let all = targets(&out);
     for expected in [
-        "cpp enum-class A -> api/cpp/e.md#cpp.A",
-        "cpp enum-struct B -> api/cpp/e.md#cpp.B",
-        "cpp enum C -> api/cpp/e.md#cpp.C",
+        "cpp enum-class A -> api/cpp/e.hpp.md#cpp.A",
+        "cpp enum-struct B -> api/cpp/e.hpp.md#cpp.B",
+        "cpp enum C -> api/cpp/e.hpp.md#cpp.C",
     ] {
         assert!(all.contains(&expected.to_owned()), "{expected}: {all:?}");
     }
@@ -872,5 +874,193 @@ fn docs_lines_point_at_docs_text() {
             }
         }
         assert!(mapped > 0, "{path}");
+    }
+}
+
+/// The source paths of the documents a run wrote.
+fn sources(run: &TestRun) -> Vec<&str> {
+    run.documents
+        .iter()
+        .map(|(d, _)| d.source.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn header_and_item_of_one_name_are_distinct() {
+    let dir = Headers::new(
+        "same-name",
+        &[
+            ("geo.hpp", "namespace geo {\n/** F. */\nvoid f();\n}\n"),
+            ("point.h", "/** A point. */\nstruct point { int x; };\n"),
+        ],
+    );
+    let out = build(&dir.0, json!({"paths": ["geo.hpp", "point.h"]}), &[]).await;
+    let all = targets(&out);
+    for expected in [
+        "cpp header geo.hpp -> api/cpp/geo.hpp.md#cpp.geo.hpp",
+        "cpp namespace geo -> api/cpp/geo.md#cpp.geo",
+        "c header point.h -> api/c/point.h.md#c.point.h",
+        "c struct point -> api/c/point.h.md#c.point",
+    ] {
+        assert!(all.contains(&expected.to_owned()), "{expected}: {all:?}");
+    }
+    let mut anchors: Vec<&str> = all.iter().map(|t| t.rsplit('#').next().unwrap()).collect();
+    anchors.sort_unstable();
+    let count = anchors.len();
+    anchors.dedup();
+    assert_eq!(anchors.len(), count, "{all:?}");
+    let mut paths = sources(&out);
+    paths.sort_unstable();
+    let count = paths.len();
+    paths.dedup();
+    assert_eq!(paths.len(), count, "{:?}", sources(&out));
+}
+
+#[test]
+fn extern_cpp_inside_extern_c_is_not_c() {
+    let dir = Headers::new(
+        "extern-cpp",
+        &[(
+            "lib.hpp",
+            "extern \"C\" {\nextern \"C++\" {\n/** G. */\nint g(int a);\n}\n/** H. */\nint h(int a);\n}\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["lib.hpp"]}));
+    let g = find(&found.items, "g");
+    assert_ne!(g.extra.get("linkage").map(String::as_str), Some("C"));
+    assert!(Clang.also_in(g).is_empty());
+    let h = find(&found.items, "h");
+    assert_eq!(h.extra.get("linkage").map(String::as_str), Some("C"));
+}
+
+#[test]
+fn extern_c_reaches_into_namespaces() {
+    let dir = Headers::new(
+        "extern-c-ns",
+        &[(
+            "lib.hpp",
+            "extern \"C\" {\nnamespace ns {\n/** F. */\nvoid f();\n}\n/** S. */\nstruct S {\n/** X. */\nint x;\n};\n}\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["lib.hpp"]}));
+    let f = find(&found.items, "ns::f");
+    assert_eq!(f.extra.get("linkage").map(String::as_str), Some("C"));
+    assert_eq!(Clang.also_in(f), [("c".to_owned(), vec!["f".to_owned()])]);
+    assert!(!find(&found.items, "ns").extra.contains_key("linkage"));
+    assert!(!find(&found.items, "S::x").extra.contains_key("linkage"));
+}
+
+#[tokio::test]
+async fn auto_directives_place_every_kind() {
+    let dir = Headers::new(
+        "every-kind",
+        &[
+            (
+                "k.hpp",
+                "/** A point. */\nstruct P {\n/** Makes. */\nP();\n/** Ends. */\n~P();\n/** Norm. */\ndouble norm() const;\n/** Truth. */\nexplicit operator bool() const;\n};\n",
+            ),
+            (
+                "k.h",
+                "/** Most. */\nstatic const int MAXV = 3;\n/** Anonymous. */\nenum { A1, A2 };\n",
+            ),
+        ],
+    );
+    let page = "```{cpp:auto-function} P::norm\n```\n\n```{cpp:auto-function} P::P\n```\n\n```{cpp:auto-function} P::~P\n```\n\n```{c:auto-variable} MAXV\n```\n\n```{c:auto-enumerator} A1\n```\n\nSee {c:enumerator}`A1` and {cpp:func}`P::norm`.\n";
+    let out = build(
+        &dir.0,
+        json!({"paths": ["k.hpp", "k.h"]}),
+        &[("guide.md", page)],
+    )
+    .await;
+    let (guide, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let blocks: Vec<&str> = guide
+        .descendants()
+        .filter_map(|n| match n {
+            Node::CodeBlock(c) => Some(c.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "double norm() const",
+        "P()",
+        "~P()",
+        "static const int MAXV = 3",
+        "A1",
+    ] {
+        assert!(blocks.contains(&expected), "no {expected:?} in {blocks:?}");
+    }
+    let all = links(&guide.children);
+    for expected in [
+        "A1 -> api/c/k.h.md#c.A1",
+        "P::norm() -> api/cpp/k.hpp.md#cpp.P.norm",
+    ] {
+        assert!(all.contains(&expected.to_owned()), "{expected}: {all:?}");
+    }
+    // A conversion function's name has a space: no auto directive takes it.
+    let found = dir.extract(json!({"paths": ["k.hpp"]}));
+    assert_eq!(
+        find(&found.items, "P::operator bool").construct.as_deref(),
+        Some("function")
+    );
+}
+
+/// A directory with a header, a C source and a README.
+fn mixed_dir(name: &str) -> Headers {
+    Headers::new(
+        name,
+        &[
+            ("inc/a.h", &declaring("a")),
+            ("inc/a.c", "int a(void) { return 0; }\n"),
+            ("inc/README.md", "# Headers\n"),
+        ],
+    )
+}
+
+#[test]
+fn walks_keep_mapped_files_only() {
+    let dir = mixed_dir("walk-language");
+    let found = dir.extract(json!({"paths": [{"path": "inc", "language": "c"}]}));
+    assert_eq!(found.files, ["inc/a.h"]);
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let dir = mixed_dir("walk-plain");
+    let found = dir.extract(json!({"paths": ["inc"]}));
+    assert_eq!(found.files, ["inc/a.h"]);
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+}
+
+#[test]
+fn listed_unmapped_file_warns() {
+    let dir = Headers::new("listed-unmapped", &[("x.inl", &declaring("x"))]);
+    let found = dir.extract(json!({"paths": ["x.inl"]}));
+    assert!(found.files.is_empty(), "{:?}", found.files);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("x.inl") && d.message.contains("`extensions`")),
+        "{:?}",
+        found.diagnostics
+    );
+    // With a language, it is documented.
+    let found = dir.extract(json!({"paths": [{"path": "x.inl", "language": "cpp"}]}));
+    assert_eq!(found.files, ["x.inl"]);
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+}
+
+#[tokio::test]
+async fn writes_link_roles() {
+    let dir = Headers::new("link-roles", &[]);
+    let out = build(&dir.0, json!({"generate": false}), &[]).await;
+    let entries: Vec<Value> = out
+        .entries("link-roles")
+        .into_iter()
+        .map(|e| e.value)
+        .collect();
+    for entry in [
+        json!({"domain": "cpp", "role": "func", "kinds": ["function"], "domains": ["cpp", "c"]}),
+        json!({"domain": "c", "role": "func", "kinds": ["function"], "domains": ["c"]}),
+    ] {
+        assert!(entries.contains(&entry), "no {entry} in {entries:#?}");
     }
 }

@@ -25,17 +25,25 @@
 //! ```
 //!
 //! - **Paths** (relative to the project directory): a header is
-//!   documented on a page of its own, named after its file; a directory
-//!   documents every header below it (named by their paths in it), and is
-//!   an include directory (`-I`) for them all. `{ path, module }` names a
-//!   header's page (or prefixes a directory's); `{ path, language }` sets
-//!   the language of every header at or below the path.
+//!   documented on a page of its own, named by its file name with its
+//!   extension (`geo.hpp` is the item `geo.hpp`, page
+//!   `api/cpp/geo.hpp.md`, anchor `cpp.geo.hpp`, apart from a namespace
+//!   `geo`); a directory documents every header below it (named by their
+//!   paths in it, `sub/geo.hpp`), and is an include directory (`-I`) for
+//!   them all. `{ path, module }` names a header's page (or prefixes a
+//!   directory's); `{ path, language }` sets the language of every header
+//!   at or below the path.
 //! - **A header's language** is the one its extension maps to: `.h` is
 //!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++.
 //!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
 //!   project whose headers are `.h`); a `paths` entry's `language` wins
-//!   over it. A file with an unmapped extension is skipped, with a
-//!   warning; in a directory, files with no extension are not headers.
+//!   over it. In a directory, only files whose extension is mapped are
+//!   headers: others (`README.md`, `.c` sources) are skipped silently,
+//!   but header-like ones (`.inl`, `.inc`, `.ixx`, `.cppm`, `.tcc`,
+//!   `.txx`, `.icc`) with a warning, and an entry's `language` does not
+//!   make them headers. A file listed on its own is documented if its
+//!   extension is mapped or its entry names a `language`; else it is
+//!   skipped, with a warning.
 //!   Each header is parsed once, in its language (`-x c
 //!   -std=c17` or `-x c++ -std=c++20`, then `args`, then `c_args` or
 //!   `cpp_args`), and its items are that language's domain's.
@@ -43,10 +51,15 @@
 //!   qualifies names by namespaces and classes only, so `add` declared in
 //!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
 //!   namespace opened in several headers is one namespace, with one page.
-//! - **C linkage:** an item in an `extern "C"` block of a C++ header is
-//!   documented as a `cpp` item and is also `c`'s, by its unqualified
-//!   name, at the same place, so `c` roles and other projects' C
-//!   references find it.
+//! - **C linkage:** an item in an `extern "C"` block of a C++ header (in
+//!   a namespace there too, but not a record's members, nor an inner
+//!   `extern "C++"` block's items) is documented as a `cpp` item and is
+//!   also `c`'s, by its unqualified name, at the same place, so `c` roles
+//!   and other projects' C references find it.
+//! - **Constructs:** methods, constructors, destructors and conversion
+//!   functions are `function`s to directives and roles
+//!   (`cpp:auto-function`, `cpp:func`), constants `variable`s, and an
+//!   anonymous enum's enumerators `enumerator`s.
 //! - **What is documented:** what each header declares itself:
 //!   namespaces, classes, structs and unions with their members (fields,
 //!   methods, constructors, nested types), enums and their enumerators,
