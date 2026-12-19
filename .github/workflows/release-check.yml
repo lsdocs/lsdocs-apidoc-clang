@@ -30,9 +30,8 @@ jobs:
     with:
       apt-packages: libclang-dev
 
-  # The lsdocs-apidoc-c and lsdocs-apidoc-cpp executables: their archives,
-  # wheels and npm packages (artifacts unused). No musl target (tag.yml
-  # says why).
+  # The lsdocs-apidoc-clang executable: its archives, wheels and npm
+  # packages (artifacts unused). No musl target (tag.yml says why).
   exe:
     if: >-
       github.event_name == 'pull_request'
@@ -43,7 +42,7 @@ jobs:
       contents: read
     with:
       package: lsdocs-apidoc-clang
-      binaries: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      binaries: lsdocs-apidoc-clang
       targets: >-
         ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
         "x86_64-apple-darwin", "aarch64-apple-darwin",
@@ -93,6 +92,6 @@ jobs:
     permissions:
       contents: read
     with:
-      binary: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      binary: lsdocs-apidoc-clang
       npm-name: "@lsdocs/apidoc-clang"
       version: ${{ needs.exe-version.outputs.version }}

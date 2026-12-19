@@ -1,13 +1,12 @@
 # A `<crate>/v<version>` tag (pushed by release.yml after a release PR is
 # merged) gets its GitHub release, created with gh. A
-# `lsdocs-apidoc-clang/v*` tag builds the crate's two executables,
-# `lsdocs-apidoc-c` and `lsdocs-apidoc-cpp`: their archives (one per
-# target, holding both), attached to the release for cargo-binstall (see
-# crates/apidoc-clang/Cargo.toml), and like it one package holding both
-# on PyPI (`lsdocs-apidoc-clang`, its wheels) and on npm
-# (`@lsdocs/apidoc-clang` and one package per platform).
+# `lsdocs-apidoc-clang/v*` tag builds the crate's executable,
+# `lsdocs-apidoc-clang`: its archives (one per target), attached to the
+# release for cargo-binstall (see crates/apidoc-clang/Cargo.toml), and
+# the package holding it on PyPI (`lsdocs-apidoc-clang`, its wheels) and
+# on npm (`@lsdocs/apidoc-clang` and one package per platform).
 # Not for x86_64-unknown-linux-musl: a static musl binary cannot load
-# libclang (dlopen), which the executables load at run time.
+# libclang (dlopen), which the executable loads at run time.
 name: Tag
 
 on:
@@ -32,7 +31,7 @@ jobs:
       contents: read
     with:
       package: lsdocs-apidoc-clang
-      binaries: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      binaries: lsdocs-apidoc-clang
       targets: >-
         ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
         "x86_64-apple-darwin", "aarch64-apple-darwin",
@@ -106,15 +105,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: echo "version=${TAG##*/v}" >> "$GITHUB_OUTPUT"
 
-  # `@lsdocs/apidoc-clang` (both executables in its `bin`) and its
-  # platform packages.
+  # `@lsdocs/apidoc-clang` (the executable in its `bin`) and its platform
+  # packages.
   npm-exe:
     needs: [node-version, exe]
     uses: lsdocs/.github/.github/workflows/build-npm-bin.yml@main
     permissions:
       contents: read
     with:
-      binary: lsdocs-apidoc-c lsdocs-apidoc-cpp
+      binary: lsdocs-apidoc-clang
       npm-name: "@lsdocs/apidoc-clang"
       version: ${{ needs.node-version.outputs.version }}
 

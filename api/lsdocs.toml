@@ -1,7 +1,7 @@
 # lsdocs-apidoc-clang's API pages, built by `nur api` into api/site.
 
 [site]
-title = "apidoc-c and apidoc-cpp samples"
+title = "apidoc-clang samples"
 
 [build]
 source_dir = "content"
@@ -11,12 +11,8 @@ name = "markdown"
 builtin = "parser-myst"
 
 [[plugins]]
-name = "c"
-builtin = "apidoc-c"
-
-[[plugins]]
-name = "cpp"
-builtin = "apidoc-cpp"
+name = "clang"
+builtin = "apidoc-clang"
 
 [[plugins]]
 name = "toc"

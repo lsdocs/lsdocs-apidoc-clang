@@ -1,6 +1,6 @@
 [package]
 name = "lsdocs-apidoc-clang"
-description = "First-party plugins documenting C and C++ APIs with libclang."
+description = "The first-party plugin documenting C and C++ APIs with libclang."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -27,8 +27,7 @@ lsdocs-parser-markdown.workspace = true
 lsdocs-parser-rst.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
-# `cargo binstall lsdocs-apidoc-clang` installs the `lsdocs-apidoc-c` and
-# `lsdocs-apidoc-cpp` executables from the `lsdocs-apidoc-clang/v<version>`
-# release (tag.yml).
+# `cargo binstall lsdocs-apidoc-clang` installs the `lsdocs-apidoc-clang`
+# executable from the `lsdocs-apidoc-clang/v<version>` release (tag.yml).
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/{ name }/v{ version }/{ name }-{ target }{ archive-suffix }"
