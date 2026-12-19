@@ -54,10 +54,9 @@ TODO are there too; keep them current.
 
 The tests need libclang (10 or later; `crates/apidoc-clang/README.md`
 says how to install it) and document `examples/clang-sample`; the
-executables' test (`crates/apidoc-clang/tests/executable.rs`, `--version`)
+executable's test (`crates/apidoc-clang/tests/executable.rs`, `--version`)
 does not.
 
-`crates/apidoc-clang/src/bin` holds the `lsdocs-apidoc-c` and
-`lsdocs-apidoc-cpp` executables (released by `tag.yml`);
-`crates/apidoc-clang/pyproject.toml` puts both in PyPI's
-`lsdocs-apidoc-clang` (maturin `bindings = "bin"`).
+`crates/apidoc-clang/src/bin` holds the `lsdocs-apidoc-clang` executable
+(released by `tag.yml`); `crates/apidoc-clang/pyproject.toml` puts it in
+PyPI's `lsdocs-apidoc-clang` (maturin `bindings = "bin"`).

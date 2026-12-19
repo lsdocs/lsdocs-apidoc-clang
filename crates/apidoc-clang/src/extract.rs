@@ -1,11 +1,11 @@
 //! Headers to API items, with libclang.
 //!
-//! Each header is parsed on its own (a translation unit), and what it
-//! declares itself (not what it includes) is documented: a module per
-//! header, its namespaces, records, enums, functions, variables, type
-//! aliases and macros.
+//! Each header is parsed on its own (a translation unit), in its language,
+//! and what it declares itself (not what it includes) is documented: a
+//! page per header, its namespaces, records, enums, functions, variables,
+//! type aliases and macros, named without the header.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -14,6 +14,9 @@ use clang::{Accessibility, Entity, EntityKind, Index};
 use lsdocs_apidoc::{Item, ItemKind, Location, Signature, Visibility};
 use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
+use serde_json::Value;
+
+use lsdocs_apidoc_plugin::Language;
 
 use crate::Lang;
 use crate::text::{self, Stop};
@@ -38,14 +41,163 @@ holding it if it is elsewhere";
 pub(crate) enum Entry {
     /// A header, or a directory of headers.
     Path(String),
-    /// A header and its module's name, or a directory and its modules'
-    /// prefix.
-    Named {
+    /// A header or directory, with its page's name (or prefix) and its
+    /// headers' language.
+    Table {
         /// The path.
         path: String,
-        /// The module name.
-        module: String,
+        /// The page's name, or the prefix of the directory's.
+        #[serde(default)]
+        module: Option<String>,
+        /// The language of every header at or below the path: `c` or
+        /// `cpp`.
+        #[serde(default)]
+        language: Option<String>,
     },
+}
+
+impl Entry {
+    fn path(&self) -> &str {
+        match self {
+            Entry::Path(path) | Entry::Table { path, .. } => path,
+        }
+    }
+
+    fn module(&self) -> Option<&str> {
+        match self {
+            Entry::Path(_) => None,
+            Entry::Table { module, .. } => module.as_deref(),
+        }
+    }
+}
+
+/// The plugin's own settings.
+#[derive(Debug, Default)]
+pub(crate) struct Settings {
+    /// What to document, each with the language it sets, if any.
+    entries: Vec<(Entry, Option<Lang>)>,
+    /// Arguments for every header.
+    args: Vec<String>,
+    /// Arguments for C headers.
+    c_args: Vec<String>,
+    /// Arguments for C++ headers.
+    cpp_args: Vec<String>,
+    /// Header extensions (without the dot) and their languages, over the
+    /// defaults.
+    extensions: BTreeMap<String, Lang>,
+}
+
+impl Settings {
+    /// The settings in `options` (the plugin's settings whole).
+    pub(crate) fn read(options: &Value) -> Result<Self, String> {
+        let entries: Vec<Entry> = match options.get("paths") {
+            Some(paths) => serde_json::from_value(paths.clone()).map_err(|e| {
+                format!(
+                    "`paths` must be a list of paths or {{ path, module, language }} tables: {e}"
+                )
+            })?,
+            None => return Err("the `paths` option is missing".into()),
+        };
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let language = match &entry {
+                    Entry::Table {
+                        language: Some(name),
+                        path,
+                        ..
+                    } => Some(Lang::named(name).ok_or_else(|| {
+                        format!(
+                            "`paths`: the language of `{path}` must be `c` or `cpp`, not `{name}`"
+                        )
+                    })?),
+                    _ => None,
+                };
+                Ok((entry, language))
+            })
+            .collect::<Result<_, String>>()?;
+        let strings = |key: &str| -> Result<Vec<String>, String> {
+            match options.get(key) {
+                Some(value) => serde_json::from_value(value.clone())
+                    .map_err(|e| format!("`{key}` must be a list of strings: {e}")),
+                None => Ok(Vec::new()),
+            }
+        };
+        let mut extensions = BTreeMap::new();
+        if let Some(table) = options.get("extensions") {
+            let table: BTreeMap<String, String> = serde_json::from_value(table.clone())
+                .map_err(|e| format!("`extensions` must map extensions to `c` or `cpp`: {e}"))?;
+            for (extension, name) in table {
+                let language = Lang::named(&name).ok_or_else(|| {
+                    format!("`extensions`: `{extension}` must map to `c` or `cpp`, not `{name}`")
+                })?;
+                extensions.insert(extension.trim_start_matches('.').to_owned(), language);
+            }
+        }
+        Ok(Self {
+            entries,
+            args: strings("args")?,
+            c_args: strings("c_args")?,
+            cpp_args: strings("cpp_args")?,
+            extensions,
+        })
+    }
+
+    /// The language of headers ending in `.extension`, by `extensions` or
+    /// the defaults.
+    fn by_extension(&self, extension: &str) -> Option<Lang> {
+        self.extensions.get(extension).copied().or(match extension {
+            "h" => Some(Lang::C),
+            "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" => Some(Lang::Cpp),
+            _ => None,
+        })
+    }
+
+    /// The language of the header at `full` (under `root`): that of the
+    /// closest `paths` entry at or above it naming one, else its
+    /// extension's.
+    fn language(&self, root: &Path, full: &Path) -> Option<Lang> {
+        self.entries
+            .iter()
+            .filter_map(|(entry, language)| {
+                let at = root.join(entry.path());
+                full.starts_with(&at)
+                    .then_some(*language)
+                    .flatten()
+                    .map(|l| (at.components().count(), l))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, l)| l)
+            .or_else(|| self.by_extension(extension(full)))
+    }
+
+    /// The compiler arguments of `lang`'s headers, include directories
+    /// `includes` among them.
+    fn arguments(&self, lang: Lang, includes: &[PathBuf]) -> Vec<String> {
+        let mut arguments: Vec<String> = match lang {
+            Lang::C => vec!["-x".into(), "c".into(), "-std=c17".into()],
+            Lang::Cpp => vec!["-x".into(), "c++".into(), "-std=c++20".into()],
+        };
+        arguments.extend(includes.iter().map(|d| format!("-I{}", d.display())));
+        arguments.extend(self.args.iter().cloned());
+        arguments.extend(
+            match lang {
+                Lang::C => &self.c_args,
+                Lang::Cpp => &self.cpp_args,
+            }
+            .iter()
+            .cloned(),
+        );
+        arguments
+    }
+}
+
+/// A file's extension, without the dot (empty if none).
+fn extension(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once('.'))
+        .map_or("", |(_, e)| e)
 }
 
 /// What extraction found.
@@ -60,22 +212,17 @@ pub(crate) struct Found {
 struct Header {
     /// Its path on disk.
     full: PathBuf,
-    /// Its path from the site directory, `/`-separated.
+    /// Its path from the project directory, `/`-separated.
     shown: String,
-    /// Its module's name.
+    /// Its page's name.
     module: String,
     /// How it is included: its path in the directory given.
     include: String,
 }
 
-/// Documents the headers at `entries` (relative to `root`), parsed with
-/// `args`.
-pub(crate) fn extract(
-    entries: &[Entry],
-    root: &Path,
-    lang: Lang,
-    args: &[String],
-) -> Result<Found, String> {
+/// Documents the headers `settings` name (relative to `root`), each in
+/// its language.
+pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String> {
     let _guard = CLANG.lock().unwrap_or_else(PoisonError::into_inner);
     let clang = clang::Clang::new().map_err(|e| format!("cannot load libclang: {e}. {INSTALL}"))?;
     if let Some(library) = clang_sys::get_library() {
@@ -85,16 +232,14 @@ pub(crate) fn extract(
     let mut found = Found::default();
     let mut headers: Vec<Header> = Vec::new();
     let mut include_dirs: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let (path, name) = match entry {
-            Entry::Path(p) => (p.as_str(), None),
-            Entry::Named { path, module } => (path.as_str(), Some(module.as_str())),
-        };
+    for (entry, _) in &settings.entries {
+        let path = entry.path();
+        let name = entry.module();
         let full = root.join(path);
         if full.is_dir() {
             include_dirs.push(full.clone());
             let mut files = Vec::new();
-            walk(&full, "", lang, &mut files);
+            walk(&full, "", &mut files);
             files.sort();
             for rel in files {
                 let stem = rel.rsplit_once('.').map_or(rel.as_str(), |(s, _)| s);
@@ -123,13 +268,22 @@ pub(crate) fn extract(
                 .push(problem(format!("{path}: no such file or directory")));
         }
     }
-    let mut arguments: Vec<String> = match lang {
-        Lang::C => vec!["-x".into(), "c".into(), "-std=c17".into()],
-        Lang::Cpp => vec!["-x".into(), "c++".into(), "-std=c++20".into()],
-    };
-    arguments.extend(include_dirs.iter().map(|d| format!("-I{}", d.display())));
-    arguments.extend(args.iter().cloned());
+    // Each header once (the first entry naming it names its page), in its
+    // language; the others skipped, by extension.
+    let mut documented: HashSet<PathBuf> = HashSet::new();
+    let mut unmapped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen = HashSet::new();
     for header in headers {
+        if !documented.insert(header.full.clone()) {
+            continue;
+        }
+        let Some(lang) = settings.language(root, &header.full) else {
+            unmapped
+                .entry(extension(&header.full).to_owned())
+                .or_default()
+                .push(header.shown);
+            continue;
+        };
         let source = match std::fs::read_to_string(&header.full) {
             Ok(s) => s,
             Err(e) => {
@@ -142,7 +296,7 @@ pub(crate) fn extract(
         found.files.push(header.shown.clone());
         let tu = match index
             .parser(&header.full)
-            .arguments(&arguments)
+            .arguments(&settings.arguments(lang, &include_dirs))
             .detailed_preprocessing_record(true)
             .skip_function_bodies(true)
             .keep_going(true)
@@ -178,31 +332,86 @@ pub(crate) fn extract(
             lang,
             shown: &header.shown,
             source: &source,
-            seen: HashSet::new(),
+            seen: &mut seen,
         };
-        let mut module = Item::new(ItemKind::Module, vec![header.module.clone()]);
-        module.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
-        module.docs = text::file_comment(&source).map(|d| walker.docs(&d));
-        module.location = Some(Location {
+        // The header is a page, not part of its members' names.
+        let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
+        item.domain = Some(lang.domain().to_owned());
+        item.construct = Some("header".to_owned());
+        item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
+        item.docs = text::file_comment(&source).map(|d| walker.docs(&d));
+        item.location = Some(Location {
             file: header.shown.clone(),
             line: Some(1),
         });
-        module.members = walker.members(&tu.get_entity(), &module.path, false);
-        found.items.push(module);
+        item.members = walker.members(&tu.get_entity(), &[], false);
+        found.items.push(item);
     }
+    for (extension, files) in unmapped {
+        let what = if extension.is_empty() {
+            "has no extension".to_owned()
+        } else {
+            format!("ends in `.{extension}`")
+        };
+        found.diagnostics.push(problem(format!(
+            "{}: skipped: no header language for a file that {what}; map its extension to `c` or `cpp` in `extensions`",
+            files.join(", ")
+        )));
+    }
+    merge_namespaces(&mut found.items);
     Ok(found)
 }
 
-/// Header extensions, by language.
-fn is_header(name: &str, lang: Lang) -> bool {
-    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    match lang {
-        Lang::C => ext == "h",
-        Lang::Cpp => matches!(ext, "h" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp"),
+/// Moves the namespaces of each header into the same namespace of an
+/// earlier header of its language, if there is one: names carry no
+/// header, so a namespace opened in several headers is one, with one
+/// page.
+fn merge_namespaces(headers: &mut [Item]) {
+    for i in 1..headers.len() {
+        let (before, rest) = headers.split_at_mut(i);
+        let header = &mut rest[0];
+        for member in std::mem::take(&mut header.members) {
+            let home = if member.kind == ItemKind::Namespace {
+                before.iter_mut().find(|h| {
+                    h.domain == header.domain
+                        && h.members
+                            .iter()
+                            .any(|m| m.kind == ItemKind::Namespace && m.name() == member.name())
+                })
+            } else {
+                None
+            };
+            match home {
+                Some(home) => merge(&mut home.members, member),
+                None => header.members.push(member),
+            }
+        }
     }
 }
 
-fn walk(dir: &Path, prefix: &str, lang: Lang, out: &mut Vec<String>) {
+/// Adds an item to its scope's, a namespace into the same namespace
+/// there (opened again), if there is one.
+fn merge(items: &mut Vec<Item>, item: Item) {
+    if item.kind == ItemKind::Namespace
+        && let Some(existing) = items
+            .iter_mut()
+            .find(|i| i.kind == ItemKind::Namespace && i.name() == item.name())
+    {
+        if existing.docs.is_none() {
+            existing.docs = item.docs;
+            existing.docs_lines = item.docs_lines;
+        }
+        for member in item.members {
+            merge(&mut existing.members, member);
+        }
+        return;
+    }
+    push(items, item);
+}
+
+/// Collects the files below `dir` (as paths in it), dotfiles aside, and
+/// files with no extension (`README`, `Makefile`).
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -218,8 +427,8 @@ fn walk(dir: &Path, prefix: &str, lang: Lang, out: &mut Vec<String>) {
         };
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, &rel, lang, out);
-        } else if is_header(&name, lang) {
+            walk(&path, &rel, out);
+        } else if name.contains('.') {
             out.push(rel);
         }
     }
@@ -245,8 +454,9 @@ struct Walker<'a> {
     lang: Lang,
     shown: &'a str,
     source: &'a str,
-    /// Entities documented already (by USR): redeclarations are not.
-    seen: HashSet<String>,
+    /// Entities documented already (by USR), in any header:
+    /// redeclarations are not.
+    seen: &'a mut HashSet<String>,
 }
 
 impl Walker<'_> {
@@ -305,9 +515,16 @@ impl Walker<'_> {
             }
             match child.get_kind() {
                 EntityKind::LinkageSpec => {
-                    let inner = self.members(&child, path, in_record);
-                    for item in inner {
-                        push(&mut out, item);
+                    // `extern "C"` in C++: its items have C linkage (an
+                    // inner `extern "C++"` aside).
+                    let c = self.lang == Lang::Cpp && c_linkage(&child);
+                    for mut item in self.members(&child, path, in_record) {
+                        if c && item.kind != ItemKind::Namespace {
+                            item.extra
+                                .entry("linkage".to_owned())
+                                .or_insert_with(|| "C".to_owned());
+                        }
+                        merge(&mut out, item);
                     }
                 }
                 EntityKind::Namespace => {
@@ -317,16 +534,6 @@ impl Walker<'_> {
                     let mut full = path.to_vec();
                     full.push(name.clone());
                     let members = self.members(&child, &full, false);
-                    // A namespace reopened in the header is one item.
-                    if let Some(existing) = out
-                        .iter_mut()
-                        .find(|i| i.kind == ItemKind::Namespace && i.name() == name)
-                    {
-                        for member in members {
-                            push(&mut existing.members, member);
-                        }
-                        continue;
-                    }
                     let mut item = Item::new(ItemKind::Namespace, full);
                     item.signature = Some(text_signature(format!("namespace {name}")));
                     self.set_docs(&mut item, &child);
@@ -335,7 +542,8 @@ impl Walker<'_> {
                         item.visibility = Visibility::Private;
                     }
                     item.members = members;
-                    out.push(item);
+                    // A namespace reopened in the header is one item.
+                    merge(&mut out, item);
                 }
                 EntityKind::ClassDecl
                 | EntityKind::StructDecl
@@ -504,6 +712,9 @@ impl Walker<'_> {
         full.push(name);
         let sig = text::declaration(entity, Stop::Body);
         let mut item = self.item(entity, ItemKind::Enum, full.clone(), sig);
+        if self.lang == Lang::Cpp {
+            item.construct = scoped_enum(entity).map(str::to_owned);
+        }
         // An unscoped enum's enumerators are also names of its scope;
         // documented under the enum.
         item.members = self.enumerators(entity, &full, ItemKind::Variant);
@@ -685,6 +896,30 @@ fn anonymous_enum(entity: &Entity) -> bool {
     entity
         .get_name()
         .is_none_or(|n| n.contains("(unnamed") || n.contains("(anonymous"))
+}
+
+/// A scoped enum's construct: `enum-class` or `enum-struct`, as written.
+fn scoped_enum(entity: &Entity) -> Option<&'static str> {
+    let tokens = entity.get_range()?.tokenize();
+    let mut words = tokens.iter().map(|t| t.get_spelling());
+    if words.next().as_deref() != Some("enum") {
+        return None;
+    }
+    match words.next().as_deref() {
+        Some("class") => Some("enum-class"),
+        Some("struct") => Some("enum-struct"),
+        _ => None,
+    }
+}
+
+/// Whether a linkage specification is `extern "C"`.
+fn c_linkage(entity: &Entity) -> bool {
+    entity.get_range().is_some_and(|range| {
+        range
+            .tokenize()
+            .get(1)
+            .is_some_and(|t| t.get_spelling() == "\"C\"")
+    })
 }
 
 /// Whether a record or enum is written without a name (`struct {`).

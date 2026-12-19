@@ -1,31 +1,30 @@
 # lsdocs-apidoc-clang
 
-lsdocs plugins documenting C and C++ APIs from their headers, with
-libclang: the `apidoc-c` and `apidoc-cpp` builtins. What they document,
-their options and their domains are in the lsdocs documentation
-(https://lsdocs.github.io/plugins/#apidoc-c-and-apidoc-cpp).
+The lsdocs plugin documenting C and C++ APIs from their headers, with
+libclang: the `apidoc-clang` builtin, with the `c` and `cpp` domains.
+What it documents, its options and its domains are in the lsdocs
+documentation (https://lsdocs.github.io/plugins/#apidoc-clang).
 
-## The executables
+## The executable
 
-lsdocs has the plugins built in. The `lsdocs-apidoc-c` and
-`lsdocs-apidoc-cpp` executables are the same plugins on their own, for a
-version other than the one built into lsdocs. One package installs both:
-`cargo binstall lsdocs-apidoc-clang`, `pip install lsdocs-apidoc-clang` or
-`npm install -g @lsdocs/apidoc-clang`. Then use one in place of the
-built-in with
+lsdocs has the plugin built in. The `lsdocs-apidoc-clang` executable is
+the same plugin on its own, for a version other than the one built into
+lsdocs: `cargo binstall lsdocs-apidoc-clang`, `pip install
+lsdocs-apidoc-clang` or `npm install -g @lsdocs/apidoc-clang`. Then use
+it in place of the built-in with
 
 ```toml
 [[plugins]]
-name = "cpp"
-command = ["lsdocs-apidoc-cpp", "run-plugin"]
+name = "clang"
+command = ["lsdocs-apidoc-clang", "run-plugin"]
 ```
 
-or, without installing, `command = ["uvx", "--from", "lsdocs-apidoc-clang", "lsdocs-apidoc-cpp", "run-plugin"]`
-(the package is not named like the executables). They have no commands.
-`--version` prints the plugin's version and protocol version.
+or, without installing, `command = ["uvx", "lsdocs-apidoc-clang", "run-plugin"]`.
+It has no commands. `--version` prints the plugin's version and protocol
+version.
 
-At run time they need libclang (10 or later), found as described below;
-the executables do not include it. `--version` does not load it, so a
+At run time it needs libclang (10 or later), found as described below;
+the executable does not include it. `--version` does not load it, so a
 missing libclang shows when headers are documented: the plugin reports
 that it cannot load libclang and how to install it. Prebuilt executables
 exist for Windows (x64, ARM64), macOS (x64, ARM64) and Linux with glibc
@@ -37,9 +36,9 @@ with a Rust that links musl dynamically (Alpine's `apk add cargo`, or
 
 ## libclang
 
-The plugins load libclang (version 10 or later) when they run; it is not
-linked. **Building** lsdocs needs no LLVM; **using** these plugins (and
-running their tests) needs libclang installed.
+The plugin loads libclang (version 10 or later) when it runs; it is not
+linked. **Building** lsdocs needs no LLVM; **using** this plugin (and
+running its tests) needs libclang installed.
 
 ### Windows
 

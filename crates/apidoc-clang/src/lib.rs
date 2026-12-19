@@ -1,32 +1,52 @@
-//! First-party plugins documenting C and C++ APIs from their headers, with
-//! libclang.
+//! The first-party plugin documenting C and C++ APIs from their headers,
+//! with libclang.
 //!
 //! libclang is loaded when the plugin runs, not linked: building lsdocs
-//! needs no LLVM, using these plugins needs libclang 10 or later
-//! installed (see the README). Headers are parsed as a compiler would
-//! (with the `args` given: include directories, defines, the standard),
-//! so types and templates are clang's; nothing is compiled or run.
+//! needs no LLVM, using this plugin needs libclang 10 or later installed
+//! (see the README). Headers are parsed as a compiler would (with the
+//! `args` given: include directories, defines), so types and templates
+//! are clang's; nothing is compiled or run.
 //!
-//! Two plugins, one per language, each with its domain as Sphinx has it:
+//! One plugin, `apidoc-clang`, for both languages, each with its domain
+//! as Sphinx has it (`c` and `cpp`):
 //!
 //! ```toml
 //! [[plugins]]
-//! name = "cpp"
-//! builtin = "apidoc-cpp"
+//! name = "clang"
+//! builtin = "apidoc-clang"
 //! ```
 //!
-//! with its settings in `.config/lsdocs/cpp/settings.toml`:
+//! with its settings in `.config/lsdocs/clang/settings.toml`:
 //!
 //! ```toml
-//! paths = ["include/mylib"]
+//! paths = ["include/mylib", { path = "include/compat", language = "cpp" }]
 //! args = ["-DMYLIB_API="]
+//! extensions = { h = "cpp" }
 //! ```
 //!
-//! - **Paths** (relative to the site directory): a header is a module,
-//!   named after its file; a directory every header below it (named by
-//!   their paths in it), and an include directory (`-I`) for them all.
-//!   `{ path, module }` names a header's module (or prefixes a
-//!   directory's).
+//! - **Paths** (relative to the project directory): a header is
+//!   documented on a page of its own, named after its file; a directory
+//!   documents every header below it (named by their paths in it), and is
+//!   an include directory (`-I`) for them all. `{ path, module }` names a
+//!   header's page (or prefixes a directory's); `{ path, language }` sets
+//!   the language of every header at or below the path.
+//! - **A header's language** is the one its extension maps to: `.h` is
+//!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++.
+//!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
+//!   project whose headers are `.h`); a `paths` entry's `language` wins
+//!   over it. A file with an unmapped extension is skipped, with a
+//!   warning; in a directory, files with no extension are not headers.
+//!   Each header is parsed once, in its language (`-x c
+//!   -std=c17` or `-x c++ -std=c++20`, then `args`, then `c_args` or
+//!   `cpp_args`), and its items are that language's domain's.
+//! - **Names** carry no header: C has one global namespace and C++
+//!   qualifies names by namespaces and classes only, so `add` declared in
+//!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
+//!   namespace opened in several headers is one namespace, with one page.
+//! - **C linkage:** an item in an `extern "C"` block of a C++ header is
+//!   documented as a `cpp` item and is also `c`'s, by its unqualified
+//!   name, at the same place, so `c` roles and other projects' C
+//!   references find it.
 //! - **What is documented:** what each header declares itself:
 //!   namespaces, classes, structs and unions with their members (fields,
 //!   methods, constructors, nested types), enums and their enumerators,
@@ -40,20 +60,26 @@
 //!   Markdown with `@param` / `\param`, `@return`, `@throws`, `@tparam`,
 //!   `@deprecated` and the like as sections, `\code` blocks, `\c`, `\p`,
 //!   `\b`, `\e` markup, and `\ref name` / `#name` references. A header's
-//!   `@file` comment documents its module.
-//! - **The domains:** `c` (`c:function`, `c:struct`, `c:union`,
-//!   `c:enum`, `c:enumerator`, `c:member`, `c:var`, `c:macro`,
-//!   `c:type`; roles `c:func`, `c:struct`, `c:member`, `c:data`,
-//!   `c:macro`, `c:type`, ...) and `cpp` (`cpp:class`, `cpp:struct`,
-//!   `cpp:function`, `cpp:member`, `cpp:var`, `cpp:type`, `cpp:enum`,
-//!   `cpp:enumerator`, ...; roles `cpp:class`, `cpp:func`, `cpp:member`,
-//!   `cpp:type`, `cpp:any`, ...), with the framework's `module`,
-//!   `currentmodule` and `auto`.
+//!   `@file` comment documents its page. A C++ reference the `cpp` domain
+//!   lacks falls back to `c`.
+//! - **The `c` domain:** directives `c:header`, `c:function`,
+//!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
+//!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
+//!   `c:macro`, each but `c:header` with its `c:auto-<construct>`; roles
+//!   `c:func`, `c:member`, `c:var`, `c:data`, `c:macro`, `c:struct`,
+//!   `c:union`, `c:enum`, `c:enumerator`, `c:type` and `c:obj`. C names
+//!   are global: there is no scope directive.
+//! - **The `cpp` domain:** C's directives, plus `cpp:namespace`,
+//!   `cpp:class`, `cpp:enum-class`, `cpp:enum-struct` and `cpp:concept`
+//!   (with their auto directives), and `cpp:current-namespace`, which
+//!   sets the current namespace; C's roles, plus `cpp:class`,
+//!   `cpp:concept` and `cpp:any`. Its references fall back to `c`.
 //!
 //! Settings: `paths` (required for generated pages), `args` (compiler
-//! arguments, after the defaults `-x c -std=c17` or `-x c++
-//! -std=c++20`), and those of the framework (`output`, `private`,
-//! `title`, `doc_format`, `doc_style`, `generate`, `primary`).
+//! arguments for every header), `c_args` and `cpp_args` (for one
+//! language's), `extensions`, and those of the framework (`private`,
+//! `doc_format`, `doc_style`, `generate`, `primary`, which names `c` or
+//! `cpp`; `output` and `title` per domain, in a `[c]` or `[cpp]` table).
 
 mod extract;
 #[cfg(test)]
@@ -64,78 +90,115 @@ use std::path::Path;
 
 use lsdocs_apidoc::index::split_name;
 use lsdocs_apidoc::{DocStyle, Item, ItemKind, Signature};
-use lsdocs_apidoc_plugin::{Extracted, Language};
+use lsdocs_apidoc_plugin::{
+    Alias, Construct, Extracted, Family, Language, RoleDecl, ScopeKind, Vocabulary,
+};
 use lsdocs_plugin_sdk::Plugin;
+use lsdocs_plugin_sdk::config::Kind;
 use serde_json::Value;
 
-/// The C plugin (`apidoc-c`), as registered with the host.
-pub fn plugin_c() -> Plugin {
-    lsdocs_apidoc_plugin::plugin(CFamily { lang: Lang::C }, env!("CARGO_PKG_VERSION"))
+/// The plugin (`apidoc-clang`), as registered with the host.
+pub fn plugin() -> Plugin {
+    lsdocs_apidoc_plugin::family(Clang, env!("CARGO_PKG_VERSION"))
 }
 
-/// The C++ plugin (`apidoc-cpp`), as registered with the host.
-pub fn plugin_cpp() -> Plugin {
-    lsdocs_apidoc_plugin::plugin(CFamily { lang: Lang::Cpp }, env!("CARGO_PKG_VERSION"))
-}
+/// C and C++ through libclang: the family of the `c` and `cpp` domains.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Clang;
 
-/// A language of the C family.
+/// A language of the family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
-    /// C.
+    /// C, the `c` domain.
     C,
-    /// C++.
+    /// C++, the `cpp` domain.
     Cpp,
 }
 
 impl Lang {
-    fn domain(self) -> &'static str {
-        match self {
-            Lang::C => "c",
-            Lang::Cpp => "cpp",
-        }
-    }
-
-    fn code_language(self) -> &'static str {
-        match self {
-            Lang::C => "c",
-            Lang::Cpp => "cpp",
+    /// The language a settings value names: `c` or `cpp`.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "c" => Some(Lang::C),
+            "cpp" => Some(Lang::Cpp),
+            _ => None,
         }
     }
 }
 
-/// C or C++, through libclang.
-#[derive(Debug, Clone, Copy)]
-pub struct CFamily {
-    /// The language.
-    pub lang: Lang,
+impl Family for Clang {
+    type Language = Lang;
+
+    fn name(&self) -> &str {
+        "clang"
+    }
+
+    fn languages(&self) -> &[Lang] {
+        &[Lang::C, Lang::Cpp]
+    }
+
+    fn settings(&self) -> &[(&str, Kind)] {
+        SETTINGS
+    }
+
+    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
+        let settings = extract::Settings::read(options)?;
+        let found = extract::extract(&settings, root)?;
+        Ok(Extracted {
+            items: found.items,
+            files: found.files,
+            diagnostics: found.diagnostics,
+        })
+    }
+
+    /// An item in an `extern "C"` block of a C++ header is also `c`'s, by
+    /// its unqualified name.
+    fn also_in(&self, item: &Item) -> Vec<(String, Vec<String>)> {
+        if item.extra.get("linkage").map(String::as_str) == Some("C") {
+            vec![("c".to_owned(), vec![item.name().to_owned()])]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
-impl Language for CFamily {
+/// The settings the plugin reads itself.
+const SETTINGS: &[(&str, Kind)] = &[
+    ("paths", Kind::Array),
+    ("args", Kind::Array),
+    ("c_args", Kind::Array),
+    ("cpp_args", Kind::Array),
+    ("extensions", Kind::Table),
+];
+
+impl Language for Lang {
     fn domain(&self) -> &str {
-        self.lang.domain()
+        match self {
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+        }
     }
 
     fn name(&self) -> &str {
-        match self.lang {
+        match self {
             Lang::C => "C",
             Lang::Cpp => "C++",
         }
     }
 
     fn code_language(&self) -> &str {
-        self.lang.code_language()
+        self.domain()
     }
 
     fn separator(&self) -> &str {
-        match self.lang {
+        match self {
             Lang::C => ".",
             Lang::Cpp => "::",
         }
     }
 
-    fn settings(&self) -> &[(&str, lsdocs_plugin_sdk::config::Kind)] {
-        use lsdocs_plugin_sdk::config::Kind;
-        &[("paths", Kind::Array), ("args", Kind::Array)]
+    fn settings(&self) -> &[(&str, Kind)] {
+        SETTINGS
     }
 
     fn doc_format(&self) -> &str {
@@ -146,92 +209,122 @@ impl Language for CFamily {
         DocStyle::Tags
     }
 
+    /// The family's extraction, this language's headers only.
     fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        let entries: Vec<extract::Entry> = match options.get("paths") {
-            Some(paths) => serde_json::from_value(paths.clone()).map_err(|e| {
-                format!("`paths` must be a list of paths or {{ path, module }} tables: {e}")
-            })?,
-            None => return Err("the `paths` option is missing".into()),
-        };
-        let args: Vec<String> = match options.get("args") {
-            Some(args) => serde_json::from_value(args.clone())
-                .map_err(|e| format!("`args` must be a list of strings: {e}"))?,
-            None => Vec::new(),
-        };
-        let found = extract::extract(&entries, root, self.lang, &args)?;
-        Ok(Extracted {
-            items: found.items,
-            files: found.files,
-            diagnostics: found.diagnostics,
-        })
+        let mut found = Clang.extract(options, root)?;
+        found
+            .items
+            .retain(|i| i.domain.as_deref() == Some(self.domain()));
+        Ok(found)
     }
 
-    fn objects(&self) -> Vec<(String, ItemKind)> {
-        let common = [
-            ("function", ItemKind::Function),
-            ("struct", ItemKind::Struct),
-            ("union", ItemKind::Union),
-            ("enum", ItemKind::Enum),
-            ("enumerator", ItemKind::Variant),
-            ("member", ItemKind::Field),
-            ("var", ItemKind::Variable),
-            ("type", ItemKind::TypeAlias),
-            ("macro", ItemKind::Macro),
-        ];
-        let cpp: &[(&str, ItemKind)] = match self.lang {
-            Lang::C => &[],
-            Lang::Cpp => &[
-                ("class", ItemKind::Class),
-                ("enum-class", ItemKind::Enum),
-                ("enum-struct", ItemKind::Enum),
-                ("concept", ItemKind::Other("concept".into())),
-            ],
-        };
-        common
-            .into_iter()
-            .chain(cpp.iter().cloned())
-            .map(|(n, k)| (n.to_owned(), k))
-            .collect()
-    }
-
-    fn roles(&self) -> Vec<(String, Vec<ItemKind>)> {
-        use ItemKind::*;
-        let records = vec![Class, Struct, Union];
-        let mut roles = vec![
-            ("func", vec![Function, Method, Constructor]),
-            ("member", vec![Field, Variable, Constant, Variant]),
-            ("var", vec![Variable, Constant, Field]),
-            ("data", vec![Variable, Constant]),
-            ("macro", vec![Macro]),
-            ("struct", records.clone()),
-            ("union", vec![Union]),
-            ("enum", vec![Enum]),
-            ("enumerator", vec![Variant, Constant]),
-            ("type", vec![TypeAlias, Class, Struct, Union, Enum]),
-            ("obj", vec![]),
-        ];
-        if self.lang == Lang::Cpp {
-            roles.extend([
-                ("class", records),
-                ("concept", vec![Other("concept".into())]),
-                ("any", vec![]),
-            ]);
-        }
-        roles.into_iter().map(|(n, k)| (n.to_owned(), k)).collect()
+    fn vocabulary(&self) -> Vocabulary {
+        vocabulary(*self)
     }
 
     /// A hand-written declaration, as C writes it: `int add(int a, int
     /// b)`, `struct point`, `double x`, `MAX(a, b)`.
-    fn describe(&self, kind: ItemKind, signature: &str, scope: &[String]) -> Option<Item> {
+    fn describe(&self, construct: &Construct, signature: &str, scope: &[String]) -> Option<Item> {
         let name = declared_name(signature)?;
         let mut path = scope.to_vec();
         path.extend(split_name(&name));
-        let mut item = Item::new(kind, path);
+        let mut item = Item::new(construct.kind.clone(), path);
+        item.construct = Some(construct.name.clone());
         item.signature = Some(Signature {
             text: Some(signature.trim().to_owned()),
             ..Signature::default()
         });
         Some(item)
+    }
+}
+
+/// The `c` or `cpp` vocabulary.
+fn vocabulary(lang: Lang) -> Vocabulary {
+    let cpp = lang == Lang::Cpp;
+    let mut constructs = vec![
+        Construct::new("header", ItemKind::Module, "header")
+            .scope(ScopeKind::Page)
+            .no_auto(),
+        Construct::new("function", ItemKind::Function, "function"),
+        Construct::new(
+            "struct",
+            ItemKind::Struct,
+            if cpp { "class" } else { "struct" },
+        ),
+        Construct::new("union", ItemKind::Union, "union"),
+        Construct::new("enum", ItemKind::Enum, "enum"),
+        Construct::new("enumerator", ItemKind::Variant, "enumerator"),
+        Construct::new("member", ItemKind::Field, "member"),
+        Construct::new(
+            "variable",
+            ItemKind::Variable,
+            if cpp { "member" } else { "var" },
+        ),
+        Construct::new("type-alias", ItemKind::TypeAlias, "type"),
+        Construct::new("macro", ItemKind::Macro, "macro"),
+    ];
+    let role = RoleDecl::new;
+    let mut roles = vec![
+        role("func", &["function"]),
+        role("member", &["member", "var"]),
+        role("var", &["member", "var"]),
+        role("data", &["member", "var"]),
+        role("macro", &["macro"]),
+    ];
+    if cpp {
+        constructs.extend([
+            Construct::new("namespace", ItemKind::Namespace, "namespace").scope(ScopeKind::Names),
+            Construct::new("class", ItemKind::Class, "class"),
+            Construct::new("enum-class", ItemKind::Enum, "enum-class"),
+            Construct::new("enum-struct", ItemKind::Enum, "enum-struct"),
+            Construct::new("concept", ItemKind::Other("concept".into()), "concept"),
+        ]);
+        roles.extend([
+            role("class", &["class", "struct"]),
+            role("struct", &["class", "struct"]),
+            role("union", &["union"]),
+            role("enum", &["enum", "enum-class", "enum-struct"]),
+            role("enumerator", &["enumerator"]),
+            role(
+                "type",
+                &[
+                    "type",
+                    "class",
+                    "struct",
+                    "union",
+                    "enum",
+                    "enum-class",
+                    "enum-struct",
+                ],
+            ),
+            role("concept", &["concept"]),
+            role("any", &[]),
+            role("obj", &[]),
+        ]);
+    } else {
+        roles.extend([
+            role("struct", &["struct"]),
+            role("union", &["union"]),
+            role("enum", &["enum"]),
+            role("enumerator", &["enumerator"]),
+            role("type", &["type", "struct", "union", "enum"]),
+            role("obj", &[]),
+        ]);
+    }
+    Vocabulary {
+        constructs,
+        scope_directive: cpp.then(|| "current-namespace".to_owned()),
+        roles,
+        aliases: vec![
+            Alias::directive("var", "variable"),
+            Alias::directive("type", "type-alias"),
+        ],
+        domain_alias: None,
+        fallback: if cpp {
+            vec!["c".to_owned()]
+        } else {
+            Vec::new()
+        },
     }
 }
 
