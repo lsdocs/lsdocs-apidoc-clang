@@ -103,6 +103,15 @@ private:
 template <typename It>
 It largest(It first, It last);
 
+/**
+ * The largest of some shapes, by area.
+ *
+ * @param shapes The shapes.
+ * @param count How many.
+ * @return The largest, or a null pointer if there are none.
+ */
+Shape *largest_of(Shape *const *shapes, unsigned long count);
+
 /// A list of things.
 template <typename T>
 struct List {
