@@ -2,7 +2,7 @@
 //!
 //! Each header is parsed on its own (a translation unit), in its language,
 //! and what it declares itself (not what it includes) is documented: a
-//! page per header, its namespaces, records, enums, functions, variables,
+//! module item per header, its namespaces, records, enums, functions, variables,
 //! type aliases and macros, named without the header.
 
 use std::collections::{BTreeMap, HashSet};
@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
 use clang::{Accessibility, Entity, EntityKind, Index};
-use lsdocs_apidoc::{Item, ItemKind, Location, Signature, Visibility};
+use lsdocs_apidoc::{DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility};
 use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
 use serde_json::Value;
 
-use lsdocs_apidoc_plugin::Language;
+use lsdocs_apidoc_plugin::{Language, Run};
 
 use crate::Lang;
 use crate::text::{self, Stop};
@@ -41,12 +41,12 @@ holding it if it is elsewhere";
 pub(crate) enum Entry {
     /// A header, or a directory of headers.
     Path(String),
-    /// A header or directory, with its page's name (or prefix) and its
+    /// A header or directory, with its module's name (or prefix) and its
     /// headers' language.
     Table {
         /// The path.
         path: String,
-        /// The page's name, or the prefix of the directory's.
+        /// The module's name, or the prefix of the directory's.
         #[serde(default)]
         module: Option<String>,
         /// The language of every header at or below the path: `c` or
@@ -213,21 +213,97 @@ pub(crate) struct Found {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// An entry of `paths` that exists.
+struct Place<'a> {
+    /// Its path on disk.
+    full: PathBuf,
+    /// The number of components of `full`: the outermost entry has the
+    /// fewest.
+    depth: usize,
+    /// Whether it is a directory.
+    dir: bool,
+    /// The path as written.
+    path: &'a str,
+    /// Its `module`.
+    module: Option<&'a str>,
+}
+
+impl Place<'_> {
+    /// The path as written, `/`-separated, with no trailing separator.
+    fn shown_path(&self) -> String {
+        self.path
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned()
+    }
+}
+
 /// A header to document.
 struct Header {
     /// Its path on disk.
     full: PathBuf,
     /// Its path from the project directory, `/`-separated.
     shown: String,
-    /// Its page's name.
+    /// Its module's name.
     module: String,
     /// How it is included: its path in the directory given.
     include: String,
 }
 
+impl Header {
+    /// The header at `full`, named by the outermost entry holding it (a
+    /// directory has its files, a file itself), as part of that entry.
+    fn of(places: &[Place], full: PathBuf) -> Self {
+        let owner = places
+            .iter()
+            .filter(|p| {
+                if p.dir {
+                    full.starts_with(&p.full)
+                } else {
+                    full == p.full
+                }
+            })
+            .min_by_key(|p| p.depth);
+        match owner {
+            Some(owner) if owner.dir => {
+                let rel = full
+                    .strip_prefix(&owner.full)
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_default();
+                Self {
+                    shown: format!("{}/{rel}", owner.shown_path()),
+                    // Named by its file, extension and all: a header
+                    // `geo.hpp` and a namespace `geo` are two items.
+                    module: match owner.module {
+                        Some(prefix) => format!("{prefix}/{rel}"),
+                        None => rel.clone(),
+                    },
+                    include: rel,
+                    full,
+                }
+            }
+            owner => {
+                let path = owner.map_or("", |o| o.path);
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                Self {
+                    shown: path.replace('\\', "/"),
+                    module: owner.and_then(|o| o.module).unwrap_or(file).to_owned(),
+                    include: file.to_owned(),
+                    full,
+                }
+            }
+        }
+    }
+}
+
 /// Documents the headers `settings` name (relative to `root`), each in
 /// its language.
-pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String> {
+pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Found, String> {
     let _guard = CLANG.lock().unwrap_or_else(PoisonError::into_inner);
     let clang = clang::Clang::new().map_err(|e| format!("cannot load libclang: {e}. {INSTALL}"))?;
     if let Some(library) = clang_sys::get_library() {
@@ -236,64 +312,76 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
     let index = Index::new(&clang, false, false);
     let mut found = Found::default();
     let mut headers: Vec<Header> = Vec::new();
-    let mut include_dirs: Vec<PathBuf> = Vec::new();
     // Skipped files, by extension, to warn about.
     let mut unmapped: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+    let mut places: Vec<Place> = Vec::new();
     for (entry, _) in &settings.entries {
-        let path = entry.path();
-        let name = entry.module();
-        let full = root.join(path);
-        if full.is_dir() {
-            include_dirs.push(full.clone());
+        let full = root.join(entry.path());
+        if full.is_dir() || full.is_file() {
+            places.push(Place {
+                depth: full.components().count(),
+                dir: full.is_dir(),
+                full,
+                path: entry.path(),
+                module: entry.module(),
+            });
+        } else {
+            found.diagnostics.push(problem(format!(
+                "{}: no such file or directory",
+                entry.path()
+            )));
+        }
+    }
+    // A directory inside another is no include directory of its own.
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    for place in places.iter().filter(|p| p.dir) {
+        let nested = places
+            .iter()
+            .any(|o| o.dir && o.full != place.full && place.full.starts_with(&o.full));
+        if !nested && !include_dirs.contains(&place.full) {
+            include_dirs.push(place.full.clone());
+        }
+    }
+    for place in &places {
+        if place.dir {
             let mut files = Vec::new();
-            walk(&full, "", &mut files);
+            walk(&place.full, "", &mut files);
             files.sort();
             for rel in files {
-                let shown = format!("{}/{rel}", path.trim_end_matches(['/', '\\']));
+                let full = place.full.join(&rel);
                 // Only files whose extension maps to a language are
                 // headers; header-like ones that do not are reported.
                 if settings.by_extension(extension(Path::new(&rel))).is_none() {
                     let ext = extension(Path::new(&rel));
                     if HEADER_LIKE.contains(&ext) {
+                        let shown = format!("{}/{rel}", place.shown_path());
                         unmapped
                             .entry(ext.to_owned())
                             .or_default()
-                            .push((shown, full.join(&rel)));
+                            .push((shown, full));
                     }
                     continue;
                 }
-                headers.push(Header {
-                    full: full.join(&rel),
-                    shown,
-                    // Named by its file, extension and all: a header
-                    // `geo.hpp` and a namespace `geo` are two pages.
-                    module: match name {
-                        Some(prefix) => format!("{prefix}/{rel}"),
-                        None => rel.clone(),
-                    },
-                    include: rel.clone(),
-                });
+                headers.push(Header::of(&places, full));
             }
-        } else if full.is_file() {
-            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            headers.push(Header {
-                full,
-                shown: path.replace('\\', "/"),
-                module: name.unwrap_or(file).to_owned(),
-                include: file.to_owned(),
-            });
         } else {
-            found
-                .diagnostics
-                .push(problem(format!("{path}: no such file or directory")));
+            headers.push(Header::of(&places, place.full.clone()));
         }
     }
-    // Each header once (the first entry naming it names its page), in its
+    // Each header once (the outermost entry naming it names it), in its
     // language; a listed file with none skipped, by extension.
     let mut documented: HashSet<PathBuf> = HashSet::new();
     let mut found_files: HashSet<PathBuf> = HashSet::new();
     let mut seen = HashSet::new();
-    for header in headers {
+    let total = headers.len();
+    for (parsed, header) in headers.into_iter().enumerate() {
+        if run.cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        run.progress(
+            "Parsing C and C++ headers",
+            Some(u8::try_from(parsed * 100 / total).unwrap_or(100)),
+        );
         if !documented.insert(header.full.clone()) {
             continue;
         }
@@ -355,12 +443,14 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
             source: &source,
             seen: &mut seen,
         };
-        // The header is a page, not part of its members' names.
+        // The header is a module, not part of its members' names.
         let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
         item.domain = Some(lang.domain().to_owned());
         item.construct = Some("header".to_owned());
         item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
-        item.docs = text::file_comment(&source).map(|d| walker.docs(&d));
+        if let Some(doc) = text::file_comment(&source).and_then(|d| walker.doc(&d, None)) {
+            doc.set(&mut item);
+        }
         item.location = Some(Location {
             file: header.shown.clone(),
             line: Some(1),
@@ -395,8 +485,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path) -> Result<Found, String>
 
 /// Moves the namespaces of each header into the same namespace of an
 /// earlier header of its language, if there is one: names carry no
-/// header, so a namespace opened in several headers is one, with one
-/// page.
+/// header, so a namespace opened in several headers is one.
 fn merge_namespaces(headers: &mut [Item]) {
     for i in 1..headers.len() {
         let (before, rest) = headers.split_at_mut(i);
@@ -422,15 +511,14 @@ fn merge_namespaces(headers: &mut [Item]) {
 
 /// Adds an item to its scope's, a namespace into the same namespace
 /// there (opened again), if there is one.
-fn merge(items: &mut Vec<Item>, item: Item) {
+fn merge(items: &mut Vec<Item>, mut item: Item) {
     if item.kind == ItemKind::Namespace
         && let Some(existing) = items
             .iter_mut()
             .find(|i| i.kind == ItemKind::Namespace && i.name() == item.name())
     {
         if existing.docs.is_none() {
-            existing.docs = item.docs;
-            existing.docs_lines = item.docs_lines;
+            take_docs(existing, &mut item);
         }
         for member in item.members {
             merge(&mut existing.members, member);
@@ -492,40 +580,54 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    /// A comment's text as Markdown.
-    fn docs(&self, stripped: &str) -> String {
-        text::markdown(stripped, self.lang.domain(), self.lang.code_language())
-    }
-
-    fn comment(&self, entity: &Entity) -> Option<String> {
-        let raw = entity.get_comment()?;
-        let docs = self.docs(&text::strip(&raw));
-        (!docs.trim().is_empty()).then_some(docs)
-    }
-
-    /// Sets `item`'s docs to `entity`'s comment, with where its lines are
-    /// (when the comment is in this file, as libclang's range says).
-    fn set_docs(&self, item: &mut Item, entity: &Entity) {
-        item.docs = self.comment(entity);
-        item.docs_lines = item
-            .docs
-            .as_deref()
-            .map(|docs| self.comment_lines(entity, docs))
+    /// A stripped comment's text with its Doxygen constructs as nodes,
+    /// and where its runs are in the source, from the comment at
+    /// `range` of the file if it is there.
+    fn doc(&self, stripped: &str, range: Option<(usize, usize)>) -> Option<Doc> {
+        let converted = text::convert(stripped, self.lang.domain(), self.lang.code_language());
+        if converted.docs.trim().is_empty() {
+            return None;
+        }
+        let map = range
+            .map(|(from, to)| text::map(self.source, from, to, stripped, &converted))
             .unwrap_or_default();
+        Some(Doc {
+            text: converted.docs,
+            nodes: converted.nodes,
+            map,
+        })
     }
 
-    fn comment_lines(&self, entity: &Entity, docs: &str) -> Vec<u32> {
-        let (Some(range), Some(raw)) = (entity.get_comment_range(), entity.get_comment()) else {
-            return Vec::new();
-        };
+    /// `entity`'s doc comment.
+    fn comment(&self, entity: &Entity) -> Option<Doc> {
+        let raw = entity.get_comment()?;
+        self.doc(&text::strip(&raw), self.comment_range(entity, &raw))
+    }
+
+    /// Sets `item`'s docs to `entity`'s comment, with where they are (when
+    /// the comment is in this file, as libclang's range says).
+    fn set_docs(&self, item: &mut Item, entity: &Entity) {
+        match self.comment(entity) {
+            Some(doc) => doc.set(item),
+            None => {
+                item.docs = None;
+                item.docs_nodes = Vec::new();
+                item.docs_map = Vec::new();
+            }
+        }
+    }
+
+    /// Where the comment `raw` of `entity` is in this file: libclang's
+    /// range, if this file holds it.
+    fn comment_range(&self, entity: &Entity, raw: &str) -> Option<(usize, usize)> {
+        let range = entity.get_comment_range()?;
         let from = range.get_start().get_file_location().offset as usize;
         let to = range.get_end().get_file_location().offset as usize;
-        // The range is in this file only if it holds the comment.
         match self.source.get(from..to) {
             Some(text) if text.replace("\r\n", "\n") == raw.replace("\r\n", "\n") => {
-                text::place(self.source, from, to, docs)
+                Some((from, to))
             }
-            _ => Vec::new(),
+            _ => None,
         }
     }
 
@@ -799,12 +901,14 @@ impl Walker<'_> {
         let mut item = self.item(entity, kind, full, sig);
         item.construct = construct;
         // An override says what it overrides, unless it says more.
-        if item.docs.is_none() {
-            item.docs = entity
+        if item.docs.is_none()
+            && let Some(doc) = entity
                 .get_overridden_methods()
                 .into_iter()
                 .flatten()
-                .find_map(|m| self.comment(&m));
+                .find_map(|m| self.comment(&m))
+        {
+            doc.set(&mut item);
         }
         Some(item)
     }
@@ -909,19 +1013,42 @@ impl Walker<'_> {
         if item.docs.is_none()
             && let Some(raw) = text::comment_above(self.source, line)
         {
-            let docs = self.docs(&text::strip(&raw));
-            if !docs.trim().is_empty() {
-                // The comment ends where the macro's line starts.
-                let end = line_start(self.source, line);
-                let first = raw.lines().next().unwrap_or_default();
-                item.docs_lines = self.source[..end]
-                    .rfind(first)
-                    .map(|from| text::place(self.source, from, end, &docs))
-                    .unwrap_or_default();
-                item.docs = Some(docs);
+            // The comment ends where the macro's line starts.
+            let end = line_start(self.source, line);
+            let first = raw.lines().next().unwrap_or_default();
+            let range = self.source[..end].rfind(first).map(|from| (from, end));
+            if let Some(doc) = self.doc(&text::strip(&raw), range) {
+                doc.set(&mut item);
             }
         }
         Some(item)
+    }
+}
+
+/// A doc comment as an item holds it.
+struct Doc {
+    text: String,
+    nodes: Vec<RecordedNode>,
+    map: Vec<DocSpan>,
+}
+
+impl Doc {
+    /// Makes it `item`'s docs.
+    fn set(self, item: &mut Item) {
+        item.docs = Some(self.text);
+        item.docs_nodes = self.nodes;
+        item.docs_map = self.map;
+    }
+}
+
+/// Moves `from`'s docs to `into`, with where they are: in `from`'s file,
+/// which then is `into`'s.
+fn take_docs(into: &mut Item, from: &mut Item) {
+    into.docs = from.docs.take();
+    into.docs_nodes = std::mem::take(&mut from.docs_nodes);
+    into.docs_map = std::mem::take(&mut from.docs_map);
+    if from.location.as_ref().map(|l| &l.file) != into.location.as_ref().map(|l| &l.file) {
+        into.location = from.location.take();
     }
 }
 
@@ -999,7 +1126,7 @@ fn typedef_named(entity: &Entity) -> bool {
 /// Adds an item to its scope's; overloads (callables of one name) are one
 /// item, with each signature, documented by the first that says
 /// something.
-fn push(items: &mut Vec<Item>, item: Item) {
+fn push(items: &mut Vec<Item>, mut item: Item) {
     if item.kind.is_callable()
         && let Some(existing) = items
             .iter_mut()
@@ -1013,7 +1140,7 @@ fn push(items: &mut Vec<Item>, item: Item) {
             sig.push_str(new);
         }
         if existing.docs.is_none() {
-            existing.docs = item.docs;
+            take_docs(existing, &mut item);
         }
         return;
     }

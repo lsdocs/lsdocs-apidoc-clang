@@ -7,30 +7,38 @@ are plugins.
 `crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtin `apidoc-clang`):
 documents C and C++ headers with libclang, one plugin for both
 languages: each header in its language (by its extension, or a setting),
-its items in the `c` or `cpp` domain, Doxygen comments as Markdown. C++
+its items in the `c` or `cpp` domain, Doxygen's own constructs (`\ref`,
+`\code`, `\b`) as doctree nodes. It writes no pages: pages place its items
+with the `auto-*` directives. C++
 references the `cpp` domain lacks fall back to `c`, and items in
 `extern "C"` blocks are `c` targets too. libclang (10 or later) is
 loaded at run time; installing it on each platform is described in
 `crates/apidoc-clang/README.md`. The crate's executable,
 `lsdocs-apidoc-clang`, is the plugin on its own (`src/bin`;
 `crates/apidoc-clang/pyproject.toml` puts it in a PyPI package).
-`examples/clang-sample` is the header library its tests (and its API
-pages) document.
+`examples/clang-sample` is the header library its tests (and the docs'
+API pages) document.
 
 The plugin's settings and output are described in the lsdocs
 documentation (https://lsdocs.github.io, "apidoc-clang").
 
 ## Known limitations
 
-- Problems lsdocs finds in doc comments point into the header only for
-  comments whose lines the extractor passes on unchanged: comments with
-  Doxygen commands it rewrote, a file's `@file` comment and a comment
-  inherited from an overridden method are reported without a place.
+- Problems lsdocs finds in doc comments point into the header, except
+  in a file's `@file` comment and in a comment inherited from a method
+  overridden in another file: those are reported without a place.
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented
   overload's comment only.
 - Template specializations are left out.
+- A header held by several entries is named by the outermost one, and
+  only directories no other directory holds are include directories: a
+  nested entry sets its `language`, `doc_format` and `doc_style` and
+  nothing else.
+- Doxygen's `\ref name "title"` form is not read: the quoted title stays
+  text. Constructs on one line (`\link ... \endlink`) are read, those
+  across lines are not.
 - In a directory of `paths`, only files whose extension `extensions`
   (or the defaults) maps are documented: files with no extension cannot
   be, and an entry's `language` does not add unmapped ones (list such a
