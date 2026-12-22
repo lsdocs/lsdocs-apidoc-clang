@@ -24,15 +24,18 @@
 //! extensions = { h = "cpp" }
 //! ```
 //!
-//! - **Paths** (relative to the project directory): a header is
-//!   documented on a page of its own, named by its file name with its
-//!   extension (`geo.hpp` is the item `geo.hpp`, page
-//!   `api/cpp/geo.hpp.md`, anchor `cpp.geo.hpp`, apart from a namespace
-//!   `geo`); a directory documents every header below it (named by their
-//!   paths in it, `sub/geo.hpp`), and is an include directory (`-I`) for
-//!   them all. `{ path, module }` names a header's page (or prefixes a
-//!   directory's); `{ path, language }` sets the language of every header
-//!   at or below the path.
+//! - **Paths** (relative to the project directory): a header is a module
+//!   item named by its file name with its extension (`geo.hpp`, apart
+//!   from a namespace `geo`); a directory documents every header below it
+//!   (named by their paths in it, `sub/geo.hpp`), and is an include
+//!   directory (`-I`) for them all. `{ path, module }` names a header
+//!   (or prefixes a directory's); `{ path, language }` sets the language
+//!   of every header at or below the path; `{ path, doc_format,
+//!   doc_style }` sets the syntax of the doc comments of the headers at
+//!   or below it. An entry inside another's path documents nothing new:
+//!   its keys override the outer entry's for the headers under it, a
+//!   header is named from the outermost entry holding it, and a nested
+//!   directory is no include directory of its own.
 //! - **A header's language** is the one its extension maps to: `.h` is
 //!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++.
 //!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
@@ -50,7 +53,7 @@
 //! - **Names** carry no header: C has one global namespace and C++
 //!   qualifies names by namespaces and classes only, so `add` declared in
 //!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
-//!   namespace opened in several headers is one namespace, with one page.
+//!   namespace opened in several headers is one namespace.
 //! - **C linkage:** an item in an `extern "C"` block of a C++ header (in
 //!   a namespace there too, but not a record's members, nor an inner
 //!   `extern "C++"` block's items) is documented as a `cpp` item and is
@@ -69,12 +72,15 @@
 //!   members are private or protected; so are `detail` namespaces and
 //!   comments tagged `@internal`. Overloads are one item with each
 //!   signature.
-//! - **Doc comments** are Doxygen's (`/** */`, `///`, `//!`, `///<`):
-//!   Markdown with `@param` / `\param`, `@return`, `@throws`, `@tparam`,
-//!   `@deprecated` and the like as sections, `\code` blocks, `\c`, `\p`,
-//!   `\b`, `\e` markup, and `\ref name` / `#name` references. A header's
-//!   `@file` comment documents its page. A C++ reference the `cpp` domain
-//!   lacks falls back to `c`.
+//! - **Doc comments** are Doxygen's (`/** */`, `///`, `//!`, `///<`),
+//!   Markdown by default, with `@param` / `\param`, `@return`,
+//!   `@throws`, `@tparam`, `@deprecated` and the like as sections. Its
+//!   own constructs are doctree nodes, not text in some markup: `\code`
+//!   blocks (`CodeBlock`), `\c` and `\p` (`InlineCode`), `\b`
+//!   (`Strong`), `\e`, `\a` and `\em` (`Emphasis`), and `\ref name`,
+//!   `\link name text \endlink` and `#name` references (`Role` nodes
+//!   of the header's domain). A header's `@file` comment documents the
+//!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
 //! - **The `c` domain:** directives `c:header`, `c:function`,
 //!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
 //!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
@@ -88,11 +94,13 @@
 //!   sets the current namespace; C's roles, plus `cpp:class`,
 //!   `cpp:concept` and `cpp:any`. Its references fall back to `c`.
 //!
-//! Settings: `paths` (required for generated pages), `args` (compiler
-//! arguments for every header), `c_args` and `cpp_args` (for one
-//! language's), `extensions`, and those of the framework (`private`,
-//! `doc_format`, `doc_style`, `generate`, `primary`, which names `c` or
-//! `cpp`; `output` and `title` per domain, in a `[c]` or `[cpp]` table).
+//! The plugin writes no pages: pages place its items with the
+//! `auto-*` directives.
+//!
+//! Settings: `paths` (required), `args` (compiler arguments for every
+//! header), `c_args` and `cpp_args` (for one language's), `extensions`,
+//! and those of the framework (`private`, `doc_format`, `doc_style`,
+//! `primary`, which names `c` or `cpp`).
 
 mod extract;
 #[cfg(test)]
@@ -104,7 +112,7 @@ use std::path::Path;
 use lsdocs_apidoc::index::split_name;
 use lsdocs_apidoc::{DocStyle, Item, ItemKind, Signature};
 use lsdocs_apidoc_plugin::{
-    Alias, Construct, Extracted, Family, Language, RoleDecl, ScopeKind, Vocabulary,
+    Alias, Construct, Extracted, Family, Language, RoleDecl, Run, ScopeKind, Vocabulary,
 };
 use lsdocs_plugin_sdk::Plugin;
 use lsdocs_plugin_sdk::config::Kind;
@@ -154,9 +162,9 @@ impl Family for Clang {
         SETTINGS
     }
 
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
         let settings = extract::Settings::read(options)?;
-        let found = extract::extract(&settings, root)?;
+        let found = extract::extract(&settings, root, run)?;
         Ok(Extracted {
             items: found.items,
             files: found.files,
@@ -223,8 +231,8 @@ impl Language for Lang {
     }
 
     /// The family's extraction, this language's headers only.
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        let mut found = Clang.extract(options, root)?;
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        let mut found = Clang.extract(options, root, run)?;
         found
             .items
             .retain(|i| i.domain.as_deref() == Some(self.domain()));
