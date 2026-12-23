@@ -1,7 +1,8 @@
-//! Declarations as written, and Doxygen comments as doc nodes.
+//! Declarations as written, and the references in Doxygen comments.
 
 use clang::Entity;
 use clang::token::TokenKind;
+use lsdocs_apidoc::docstring::{closes, fence, leaves_item, list_content};
 use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, placeholder};
 
 /// Declarations longer than this put each parameter on its own line.
@@ -282,11 +283,11 @@ pub(crate) fn strip(raw: &str) -> String {
         .join("\n")
 }
 
-/// A doc comment's text with Doxygen's constructs taken out: each is a
+/// A doc comment's text with Doxygen's references taken out: each is a
 /// placeholder in `docs` and a node in `nodes`.
 #[derive(Debug, Default)]
 pub(crate) struct Converted {
-    /// The text, a token where a construct was.
+    /// The text, a token where a reference was.
     pub docs: String,
     /// The node each token stands for, in token order.
     pub nodes: Vec<RecordedNode>,
@@ -302,114 +303,117 @@ struct Part {
     stripped: [usize; 2],
 }
 
-/// Doxygen's constructs in a stripped comment taken out as nodes (see
-/// [`Converted`]): `\code` blocks become [`DocNode::CodeBlock`] (alone
-/// in their paragraph), `\c` / `\p` [`DocNode::InlineCode`], `\b`
-/// [`DocNode::Strong`], `\e` / `\a` / `\em` [`DocNode::Emphasis`], and
-/// `\ref name`, `\link name text \endlink` and `#name` references
-/// [`DocNode::Role`]s of `domain`. Everything else stays: the sections
-/// (`\param`, `@return`, ...) are the docstring parser's, and code in
-/// backticks or fences is left as written.
-pub(crate) fn convert(text: &str, domain: &str, code_language: &str) -> Converted {
-    let mut lines: Vec<(usize, &str)> = Vec::new();
-    let mut at = 0;
-    for line in text.split('\n') {
-        lines.push((at, line));
-        at += line.len() + 1;
-    }
+/// Doxygen's references in a stripped comment taken out as nodes (see
+/// [`Converted`]): `\ref name`, `\link name text \endlink` and `#name`,
+/// each a [`DocNode::Role`] of `domain`. Everything else stays: sections
+/// (`\param`, `@return`, ...) are the docstring parser's, and markup
+/// (`\c`, `\code`) the markup parser's. Code is left as written: in
+/// backticks, fences, `\code` and `\verbatim`.
+pub(crate) fn convert(text: &str, domain: &str) -> Converted {
     let mut b = Builder {
         domain,
         out: Converted::default(),
-        has_lines: false,
-        need_blank: false,
     };
-    let mut fenced = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let (at, line) = lines[i];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            b.line(line, at, false);
-        } else if fenced {
-            b.line(line, at, false);
-        } else if let Some(language) = block_language(trimmed, code_language) {
-            let start = at + line.len() - trimmed.len();
-            let close = (i + 1..lines.len())
-                .find(|&j| matches!(command(lines[j].1.trim_start()), "endcode" | "endverbatim"));
-            let last = close.unwrap_or(lines.len() - 1);
-            let code = lines[i + 1..close.unwrap_or(lines.len())]
-                .iter()
-                .map(|(_, l)| *l)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let end = lines[last].0 + lines[last].1.len();
-            b.block(
-                DocNode::CodeBlock { language, code },
-                &text[start..end],
-                [start, end],
-            );
-            i = last;
-        } else {
-            b.line(line, at, true);
+    let mut code = Code::default();
+    let mut at = 0;
+    for line in text.split('\n') {
+        if at > 0 {
+            b.out.docs.push('\n');
         }
-        i += 1;
+        if code.holds(line) {
+            b.plain(line, at);
+        } else {
+            b.inline(line, at);
+        }
+        at += line.len() + 1;
     }
     b.out
 }
 
-/// The word after the `\` or `@` a line starts with (empty if it has
-/// none).
-fn command(trimmed: &str) -> &str {
-    trimmed
-        .strip_prefix('\\')
-        .or_else(|| trimmed.strip_prefix('@'))
-        .and_then(|c| c.split_whitespace().next())
-        .unwrap_or("")
+/// What closes a code block.
+#[derive(Debug, Clone, Copy)]
+enum CodeEnd {
+    /// A fence such as this.
+    Fence((char, usize)),
+    /// This command, anywhere in a line.
+    Command(&'static str),
 }
 
-/// If `trimmed` opens a code block (`\code`, `\code{.lang}`,
-/// `\verbatim`), its language: the block's own, else the header's (none
-/// for verbatim text).
-fn block_language(trimmed: &str, code_language: &str) -> Option<Option<String>> {
-    let word = command(trimmed);
-    let language = if word == "code" {
-        code_language
-    } else if let Some(rest) = word.strip_prefix("code{.") {
-        rest.split_once('}')?.0
-    } else if word == "verbatim" {
-        ""
-    } else {
-        return None;
-    };
-    Some((!language.is_empty()).then(|| language.to_owned()))
+/// Finds the lines that are code, read in order.
+#[derive(Debug, Default)]
+struct Code {
+    /// The end of the block around the next line, and where the content of
+    /// the list item it started begins.
+    open: Option<(CodeEnd, usize)>,
+}
+
+impl Code {
+    /// Whether `line`, the next one, is in a code block, or opens or
+    /// closes one.
+    fn holds(&mut self, line: &str) -> bool {
+        if self.open.is_some_and(|(_, item)| leaves_item(item, line)) {
+            self.open = None;
+        }
+        if let Some((end, _)) = self.open {
+            let closed = match end {
+                CodeEnd::Fence(open) => closes(open, line.trim_start()),
+                CodeEnd::Command(name) => has_command(line, name),
+            };
+            if closed {
+                self.open = None;
+            }
+            return true;
+        }
+        // A block may start after a list marker, or after a section tag.
+        let item = list_content(line);
+        let mut content = line[item..].trim_start();
+        if code_end(content).is_none()
+            && command(content).is_some()
+            && let Some((_, rest)) = content.split_once(char::is_whitespace)
+        {
+            content = rest.trim_start();
+        }
+        let Some(end) = code_end(content) else {
+            return false;
+        };
+        if !matches!(end, CodeEnd::Command(name) if has_command(content, name)) {
+            self.open = Some((end, item));
+        }
+        true
+    }
+}
+
+/// The end of the code block `content` opens.
+fn code_end(content: &str) -> Option<CodeEnd> {
+    match command(content) {
+        Some("code") => Some(CodeEnd::Command("endcode")),
+        Some("verbatim") => Some(CodeEnd::Command("endverbatim")),
+        _ => fence(content).map(CodeEnd::Fence),
+    }
+}
+
+/// The name of the command `text` starts with (`\name`, `@name`).
+fn command(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(['\\', '@'])?;
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Whether the command `name` is in `line`.
+fn has_command(line: &str, name: &str) -> bool {
+    line.match_indices(['\\', '@'])
+        .any(|(at, _)| command(&line[at..]) == Some(name))
 }
 
 /// What [`convert`] builds.
 struct Builder<'a> {
     domain: &'a str,
     out: Converted,
-    /// Whether a line is written (the next one follows a newline).
-    has_lines: bool,
-    /// Whether the next line that says something follows a blank one: a
-    /// block node was just written.
-    need_blank: bool,
 }
 
 impl Builder<'_> {
-    /// Starts a line.
-    fn new_line(&mut self) {
-        if self.has_lines {
-            self.out.docs.push('\n');
-        }
-        self.has_lines = true;
-    }
-
-    /// Whether the line written last is empty.
-    fn last_line_empty(&self) -> bool {
-        self.out.docs.is_empty() || self.out.docs.ends_with('\n')
-    }
-
     /// Text taken as it is from the stripped comment at `stripped`.
     fn plain(&mut self, text: &str, stripped: usize) {
         if text.is_empty() {
@@ -439,32 +443,7 @@ impl Builder<'_> {
         });
     }
 
-    /// A block node, on a line of its own between blank ones.
-    fn block(&mut self, node: DocNode, original: &str, stripped: [usize; 2]) {
-        if self.has_lines && !self.last_line_empty() {
-            self.new_line();
-        }
-        self.new_line();
-        self.token(node, original, stripped);
-        self.need_blank = true;
-    }
-
-    /// A line of the comment at `at`, its inline constructs taken out when
-    /// `constructs`.
-    fn line(&mut self, line: &str, at: usize, constructs: bool) {
-        if self.need_blank && !line.trim().is_empty() {
-            self.new_line();
-        }
-        self.need_blank = false;
-        self.new_line();
-        if constructs {
-            self.inline(line, at);
-        } else {
-            self.plain(line, at);
-        }
-    }
-
-    /// One line's text, with Doxygen's inline commands made nodes.
+    /// One line's text, with the references in it made nodes.
     fn inline(&mut self, line: &str, line_at: usize) {
         let mut words: Vec<(usize, &str)> = Vec::new();
         let mut at = 0;
@@ -516,27 +495,6 @@ impl Builder<'_> {
             title,
         };
         match (command, argument) {
-            (Some("c" | "p"), Some(&(at, arg))) => {
-                let (name, _) = split_punct(arg);
-                (!name.is_empty()).then(|| {
-                    let text = name.to_owned();
-                    (at + name.len(), DocNode::InlineCode { text }, 2)
-                })
-            }
-            (Some("b"), Some(&(at, arg))) => {
-                let (name, _) = split_punct(arg);
-                (!name.is_empty()).then(|| {
-                    let text = name.to_owned();
-                    (at + name.len(), DocNode::Strong { text }, 2)
-                })
-            }
-            (Some("e" | "em" | "a"), Some(&(at, arg))) => {
-                let (name, _) = split_punct(arg);
-                (!name.is_empty()).then(|| {
-                    let text = name.to_owned();
-                    (at + name.len(), DocNode::Emphasis { text }, 2)
-                })
-            }
             (Some("ref"), Some(&(at, arg))) => {
                 let (name, _) = split_punct(arg);
                 (!name.is_empty()).then(|| (at + name.len(), reference(name, None), 2))
@@ -774,27 +732,21 @@ mod tests {
         assert_eq!(strip("/// One.\n/// Two."), "One.\nTwo.");
         assert_eq!(strip("///< Trailing."), "Trailing.");
         let converted = convert(
-            "Use \\c foo, \\p bar. and @ref Baz. Call \\c f(). (see \\c g)\nSee #VEC_MAX and \\b bold `\\c x`.\n\\code\nint x;\n\\endcode\n@param x - The x.",
-            "c",
+            "Use \\c foo and @ref Baz. (see \\ref g)\nSee #VEC_MAX or `#x`.\n@param x - The x.",
             "c",
         );
         let t = placeholder;
         assert_eq!(
             converted.docs,
             format!(
-                "Use {}, {}. and {}. Call {}. (see {})\nSee {} and {} `\\c x`.\n\n{}\n\n@param x - The x.",
+                "Use \\c foo and {}. (see {})\nSee {} or `#x`.\n@param x - The x.",
                 t(0),
                 t(1),
-                t(2),
-                t(3),
-                t(4),
-                t(5),
-                t(6),
-                t(7)
+                t(2)
             )
         );
-        assert_eq!(converted.nodes[2].original, "@ref Baz");
-        assert_eq!(converted.nodes[5].original, "#VEC_MAX");
+        assert_eq!(converted.nodes[0].original, "@ref Baz");
+        assert_eq!(converted.nodes[2].original, "#VEC_MAX");
         let source = "int a;\n/** Doc\n * more. */\n#define X 1\n/// One\n/// two\n#define Y 2\n";
         assert_eq!(
             comment_above(source, 4).as_deref(),

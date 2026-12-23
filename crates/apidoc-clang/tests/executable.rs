@@ -18,5 +18,5 @@ fn executable_reports_its_protocol() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("apidoc-clang"), "{stdout}");
-    assert!(stdout.contains("protocol 0.9.0"), "{stdout}");
+    assert!(stdout.contains("protocol 0.9.1"), "{stdout}");
 }
