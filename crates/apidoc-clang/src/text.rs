@@ -594,7 +594,8 @@ struct Part {
 }
 
 /// Doxygen's references in a stripped comment taken out as nodes (see
-/// [`Converted`]): `\ref name`, `\link name text \endlink` and `#name`,
+/// [`Converted`]): `\ref name` (or `\ref name "title"`),
+/// `\link name text \endlink` and `#name`,
 /// each a [`DocNode::Role`] of `domain`. Everything else stays: sections
 /// (`\param`, `@return`, ...) are the docstring parser's, and markup
 /// (`\c`, `\code`) the markup parser's. Code is left as written: in
@@ -606,18 +607,84 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
     };
     let mut code = Code::default();
     let mut at = 0;
-    for line in text.split('\n') {
+    // Up to where nothing closes a link that is open.
+    let mut open_to = 0;
+    while let Some(rest) = text.get(at..) {
         if at > 0 {
             b.out.docs.push('\n');
         }
-        if code.holds(line) {
+        let line = rest.split('\n').next().unwrap_or_default();
+        let len = if code.holds(line) {
             b.plain(line, at);
+            line.len()
         } else {
-            b.inline(line, at);
-        }
-        at += line.len() + 1;
+            let len = if at < open_to {
+                line.len()
+            } else {
+                match with_links(rest) {
+                    Ok(len) => len,
+                    Err(searched) => {
+                        open_to = at + searched;
+                        line.len()
+                    }
+                }
+            };
+            b.inline(&rest[..len], at);
+            len
+        };
+        at += len + 1;
     }
     b.out
+}
+
+/// How long the first line of `text` is, with the lines the text of a
+/// `\link` in it goes on over. If nothing closes it, how long the paragraph
+/// is, as an error.
+fn with_links(text: &str) -> Result<usize, usize> {
+    let mut open = false;
+    let mut end = 0;
+    for (i, line) in text.split('\n').enumerate() {
+        let is_text = |c| matches!(c, "endlink" | "c" | "p" | "b" | "e" | "em" | "a" | "link");
+        // Its text ends with the paragraph.
+        if i > 0
+            && (line.trim().is_empty()
+                || command(line.trim_start()).is_some_and(|c| !is_text(c))
+                || Code::default().holds(line))
+        {
+            break;
+        }
+        end += line.len() + usize::from(i > 0);
+        let mut rest = line;
+        loop {
+            let next = find_command(rest, "link");
+            let close = end_of_link(rest).filter(|_| open);
+            match (next, close) {
+                (Some(next), None) => {
+                    open = true;
+                    rest = &rest[next + 1..];
+                }
+                (next, Some(close)) if next.is_none_or(|next| close < next) => {
+                    open = false;
+                    rest = &rest[close + 1..];
+                }
+                // Another link starts first.
+                (Some(next), Some(_)) => rest = &rest[next + 1..],
+                _ => break,
+            }
+        }
+        if !open {
+            return Ok(end);
+        }
+    }
+    Err(end)
+}
+
+/// Where the first `\endlink` is in `text`, which may follow a word
+/// directly.
+fn end_of_link(text: &str) -> Option<usize> {
+    text.match_indices(['\\', '@'])
+        .map(|(at, _)| at)
+        .find(|&at| command(&text[at..]) == Some("endlink"))
 }
 
 /// What closes a code block.
@@ -721,6 +788,13 @@ struct Builder<'a> {
 impl Builder<'_> {
     /// Text taken as it is from the stripped comment at `stripped`.
     fn plain(&mut self, text: &str, stripped: usize) {
+        if let Some((line, rest)) = text.split_once('\n') {
+            // Each line has its own place in the source.
+            self.plain(line, stripped);
+            self.out.docs.push('\n');
+            self.plain(rest, stripped + line.len() + 1);
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -748,11 +822,12 @@ impl Builder<'_> {
         });
     }
 
-    /// One line's text, with the references in it made nodes.
+    /// The text of a line (or more, see [`with_links`]), with the references
+    /// in it made nodes.
     fn inline(&mut self, line: &str, line_at: usize) {
         let mut words: Vec<(usize, &str)> = Vec::new();
         let mut at = 0;
-        for word in line.split(' ') {
+        for word in line.split([' ', '\n']) {
             words.push((at, word));
             at += word.len() + 1;
         }
@@ -802,22 +877,40 @@ impl Builder<'_> {
         match (command, argument) {
             (Some("ref"), Some(&(at, arg))) => {
                 let (name, _) = split_punct(arg);
-                (!name.is_empty()).then(|| (at + name.len(), reference(name, None), 2))
+                if name.is_empty() {
+                    return None;
+                }
+                let end = at + name.len();
+                // `\ref name "title"`.
+                if let Some(quoted) = line[end..].strip_prefix(" \"")
+                    && let Some((title, _)) = quoted.split_once('"')
+                    && !title.trim().is_empty()
+                    && !title.contains('\n')
+                {
+                    let used = 2 + title.split(' ').count();
+                    let end = end + title.len() + 3;
+                    let title = Some(title.trim().to_owned());
+                    return Some((end, reference(without_parameters(name), title), used));
+                }
+                let target = without_parameters(name);
+                let title = (target != name).then(|| name.to_owned());
+                Some((end, reference(target, title), 2))
             }
-            (Some("link"), Some(&(_, target))) => {
-                // The text runs to `\endlink`, on this line.
-                let close = (i + 2..words.len()).find(|&j| {
-                    let w = words[j].1;
-                    w.strip_prefix('\\')
-                        .or_else(|| w.strip_prefix('@'))
-                        .is_some_and(|c| {
-                            c.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']) == "endlink"
-                        })
-                })?;
-                let title = line[words[i + 2].0..words[close].0].trim();
-                let title = (!title.is_empty()).then(|| title.to_owned());
-                // `\endlink` is 8 bytes.
-                Some((words[close].0 + 8, reference(target, title), close + 1 - i))
+            (Some("link"), Some(&(at, target))) => {
+                // The text runs to `\endlink`, before another link.
+                let close = at + end_of_link(&line[at..])?;
+                if find_command(&line[at..close], "link").is_some() {
+                    return None;
+                }
+                let target = &line[at..close.min(at + target.len())];
+                if target.is_empty() {
+                    return None;
+                }
+                let title: Vec<&str> = line[at + target.len()..close].split_whitespace().collect();
+                let title = (!title.is_empty()).then(|| title.join(" "));
+                let end = close + "\\endlink".len();
+                let used = words[i..].iter().take_while(|(at, _)| *at < end).count();
+                Some((end, reference(target, title), used))
             }
             _ => {
                 let name = word.strip_prefix('#')?;
@@ -831,23 +924,33 @@ impl Builder<'_> {
     }
 }
 
+/// The name `name` without the parameters of an overload (`f(int)`).
+fn without_parameters(name: &str) -> &str {
+    if name.ends_with("()") || !name.ends_with(')') {
+        return name;
+    }
+    let from = name.find("operator()").map_or(0, |at| at + 10);
+    name[from..].find('(').map_or(name, |at| &name[..from + at])
+}
+
 /// A word without its trailing punctuation, and that punctuation.
 fn split_punct(word: &str) -> (&str, &str) {
     let base = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     // `name()` keeps its parentheses; a closing one of a parenthesis
     // around it does not.
-    let end = if base.ends_with("()") {
-        base.len()
-    } else {
-        base.trim_end_matches(')').len()
-    };
+    let mut end = base.len();
+    let count = |text: &str, c| text.matches(c).count();
+    while word[..end].ends_with(')') && count(&word[..end], ')') > count(&word[..end], '(') {
+        end -= 1;
+    }
     (&word[..end], &word[end..])
 }
 
 /// The doc comment just above line `line` (from 1) of `source`: a block
 /// comment (`/**`, `/*!`) ending on the line before, or a run of `///` or
-/// `//!` lines. libclang does not attach comments to macros.
-pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
+/// `//!` lines. With it, the number of its first line. libclang does not
+/// attach comments to macros.
+pub(crate) fn comment_above(source: &str, line: u32) -> Option<(String, u32)> {
     let lines: Vec<&str> = source.lines().collect();
     let mut i = (line as usize).checked_sub(2)?;
     let last = lines.get(i)?.trim();
@@ -860,7 +963,7 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
                 return None;
             }
             if l.starts_with("/**") || l.starts_with("/*!") {
-                return Some(lines[i..=end].join("\n"));
+                return Some((lines[i..=end].join("\n"), u32::try_from(i + 1).ok()?));
             }
             if l.starts_with("/*") {
                 return None;
@@ -879,7 +982,7 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
     while i > 0 && is_doc(lines[i - 1]) {
         i -= 1;
     }
-    Some(lines[i..=end].join("\n"))
+    Some((lines[i..=end].join("\n"), u32::try_from(i + 1).ok()?))
 }
 
 /// The file's documentation: the doc comment holding `@file` (or
@@ -1077,12 +1180,12 @@ mod tests {
         assert_eq!(converted.nodes[2].original, "#VEC_MAX");
         let source = "int a;\n/** Doc\n * more. */\n#define X 1\n/// One\n/// two\n#define Y 2\n";
         assert_eq!(
-            comment_above(source, 4).as_deref(),
-            Some("/** Doc\n * more. */")
+            comment_above(source, 4),
+            Some(("/** Doc\n * more. */".to_owned(), 2))
         );
         assert_eq!(
-            comment_above(source, 7).as_deref(),
-            Some("/// One\n/// two")
+            comment_above(source, 7),
+            Some(("/// One\n/// two".to_owned(), 5))
         );
         assert_eq!(comment_above(source, 1), None);
         assert_eq!(

@@ -1021,13 +1021,14 @@ impl Walker<'_> {
         full.push(name);
         let mut item = self.item(entity, ItemKind::Macro, full, Some(sig));
         if item.docs.is_none()
-            && let Some(raw) = text::comment_above(self.source, line)
+            && let Some((raw, first)) = text::comment_above(self.source, line)
         {
             // The comment ends where the macro's line starts.
-            let end = line_start(self.source, line);
-            let first = raw.lines().next().unwrap_or_default();
-            let range = self.source[..end].rfind(first).map(|from| (from, end));
-            if let Some(doc) = self.doc(&text::strip_own(&raw, self.internal), range) {
+            let range = (
+                line_start(self.source, first),
+                line_start(self.source, line),
+            );
+            if let Some(doc) = self.doc(&text::strip_own(&raw, self.internal), Some(range)) {
                 doc.set(&mut item);
             }
             if text::is_private(&raw) {

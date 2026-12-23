@@ -848,9 +848,11 @@ fn docs_map_points_at_docs_text() {
         let mut mapped = 0;
         for item in found.items.iter().flat_map(Item::walk) {
             let Some(docs) = &item.docs else { continue };
-            if item.docs_map.is_empty() {
+            // The header's own comment has no positions.
+            if item.kind == ItemKind::Module {
                 continue;
             }
+            assert!(!item.docs_map.is_empty(), "{}", item.qualified("."));
             mapped += 1;
             for pair in &item.docs_map {
                 let text = &docs[pair.text[0] as usize..pair.text[1] as usize];
@@ -871,6 +873,138 @@ fn docs_map_points_at_docs_text() {
         }
         assert!(mapped > 0, "{path}");
     }
+}
+
+/// Each reference in `comment`: its target and its title. The text left
+/// is checked against `rest`, where `$` stands for a reference.
+fn references(name: &str, comment: &str, rest: &str) -> Vec<(String, Option<String>)> {
+    let file = format!("{}\nvoid f(void);\n{0}\n#define M 1\n", starred(comment));
+    let dir = Headers::new(name, &[("h.h", &file)]);
+    let found = dir.extract(json!({"paths": ["h.h"]}));
+    let of = |path: &str| {
+        let item = find(&found.items, path);
+        let mut docs = item.docs.clone().unwrap_or_default();
+        for i in 0..item.docs_nodes.len() {
+            docs = docs.replace(&placeholder(i), "$");
+        }
+        assert_eq!(docs, rest);
+        for (i, node) in item.docs_nodes.iter().enumerate() {
+            let at = item.docs.as_ref().unwrap().find(&placeholder(i)).unwrap();
+            let span = item
+                .docs_map
+                .iter()
+                .find(|s| s.text[0] as usize == at)
+                .unwrap();
+            let from = &file[span.source[0] as usize..span.source[1] as usize];
+            assert_eq!(
+                from.replace("\n * ", "\n"),
+                node.original,
+                "{path}: {comment}"
+            );
+        }
+        item.docs_nodes
+            .iter()
+            .map(|n| match &n.node {
+                DocNode::Role { target, title, .. } => (target.clone(), title.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of("f"), of("M"));
+    of("f")
+}
+
+/// `\ref` with a title, and `\link` over lines.
+#[test]
+fn references_with_a_title() {
+    let titled = |target: &str, title: &str| (target.to_owned(), Some(title.to_owned()));
+    let plain = |target: &str| (target.to_owned(), None);
+    for (comment, rest, expected) in [
+        (
+            "See \\ref add \"the adder\", or @ref sub.",
+            "See $, or $.",
+            vec![titled("add", "the adder"), plain("sub")],
+        ),
+        (
+            "See \\ref add. \"Quoted\" and \\ref sub \"open.",
+            "See $. \"Quoted\" and $ \"open.",
+            vec![plain("add"), plain("sub")],
+        ),
+        (
+            "See \\link add the\nadder \\endlink and \\link sub\nthe other \\endlink.\nMore.",
+            "See $ and $.\nMore.",
+            vec![titled("add", "the adder"), titled("sub", "the other")],
+        ),
+        (
+            "See \\link add the\n\nadder \\endlink #sub",
+            "See \\link add the\n\nadder \\endlink $",
+            vec![plain("sub")],
+        ),
+        (
+            "See \\link add the\n\\param x \\endlink",
+            "See \\link add the\n\\param x \\endlink",
+            vec![],
+        ),
+        (
+            "See \\link add the one\\endlink and\nthen \\link sub the\nother\\endlink, \\link sub\\endlink.",
+            "See $ and\nthen $, $.",
+            vec![
+                titled("add", "the one"),
+                titled("sub", "the other"),
+                plain("sub"),
+            ],
+        ),
+        // The first is not closed.
+        (
+            "See \\link add the \\link sub it\\endlink",
+            "See \\link add the $",
+            vec![titled("sub", "it")],
+        ),
+        (
+            "See \\ref add(int) \"it\" (or \\ref sub(int)).",
+            "See $ (or $).",
+            vec![titled("add", "it"), titled("sub", "sub(int)")],
+        ),
+        (
+            "See `\\link add the`\nadder \\endlink",
+            "See `\\link add the`\nadder \\endlink",
+            vec![],
+        ),
+    ] {
+        assert_eq!(
+            references("titled-refs", comment, rest),
+            expected,
+            "{comment}"
+        );
+    }
+}
+
+/// Links that nothing closes are looked at once.
+#[test]
+fn many_open_links_are_read_fast() {
+    let text = "See \\link a b\n".repeat(4000);
+    let start = std::time::Instant::now();
+    let converted = super::text::convert(&text, "c");
+    assert!(converted.nodes.is_empty());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// A macro's comment is found where it is, also when it starts with a
+/// line like another one.
+#[test]
+fn a_macro_comment_is_mapped_from_its_start() {
+    let source = "///\n/// Other.\n///\nint x;\n///\n/// One.\n///\n/// Two.\n///\n#define M 1\n";
+    let dir = Headers::new("macro-map", &[("h.h", source)]);
+    let found = dir.extract(json!({"paths": ["h.h"]}));
+    let item = find(&found.items, "M");
+    assert_eq!(item.docs.as_deref(), Some("One.\n\nTwo."));
+    let mapped: Vec<&str> = item
+        .docs_map
+        .iter()
+        .map(|s| &source[s.source[0] as usize..s.source[1] as usize])
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(mapped, ["One.", "Two."]);
 }
 
 /// The source paths of the documents a run wrote.
