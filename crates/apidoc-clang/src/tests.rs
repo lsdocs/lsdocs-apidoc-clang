@@ -946,6 +946,26 @@ fn references_with_a_title() {
             vec![],
         ),
         (
+            "See \\link add the one\\endlink and\nthen \\link sub the\nother\\endlink, \\link sub\\endlink.",
+            "See $ and\nthen $, $.",
+            vec![
+                titled("add", "the one"),
+                titled("sub", "the other"),
+                plain("sub"),
+            ],
+        ),
+        // The first is not closed.
+        (
+            "See \\link add the \\link sub it\\endlink",
+            "See \\link add the $",
+            vec![titled("sub", "it")],
+        ),
+        (
+            "See \\ref add(int) \"it\" (or \\ref sub(int)).",
+            "See $ (or $).",
+            vec![titled("add", "it"), titled("sub", "sub(int)")],
+        ),
+        (
             "See `\\link add the`\nadder \\endlink",
             "See `\\link add the`\nadder \\endlink",
             vec![],
@@ -957,6 +977,16 @@ fn references_with_a_title() {
             "{comment}"
         );
     }
+}
+
+/// Links that nothing closes are looked at once.
+#[test]
+fn many_open_links_are_read_fast() {
+    let text = "See \\link a b\n".repeat(4000);
+    let start = std::time::Instant::now();
+    let converted = super::text::convert(&text, "c");
+    assert!(converted.nodes.is_empty());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 /// A macro's comment is found where it is, also when it starts with a

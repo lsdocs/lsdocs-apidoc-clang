@@ -607,6 +607,8 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
     };
     let mut code = Code::default();
     let mut at = 0;
+    // Up to where nothing closes a link that is open.
+    let mut open_to = 0;
     while let Some(rest) = text.get(at..) {
         if at > 0 {
             b.out.docs.push('\n');
@@ -616,7 +618,17 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
             b.plain(line, at);
             line.len()
         } else {
-            let len = with_links(rest);
+            let len = if at < open_to {
+                line.len()
+            } else {
+                match with_links(rest) {
+                    Ok(len) => len,
+                    Err(searched) => {
+                        open_to = at + searched;
+                        line.len()
+                    }
+                }
+            };
             b.inline(&rest[..len], at);
             len
         };
@@ -626,36 +638,53 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
 }
 
 /// How long the first line of `text` is, with the lines the text of a
-/// `\link` in it goes on over.
-fn with_links(text: &str) -> usize {
-    let mut len = 0;
+/// `\link` in it goes on over. If nothing closes it, how long the paragraph
+/// is, as an error.
+fn with_links(text: &str) -> Result<usize, usize> {
     let mut open = false;
     let mut end = 0;
     for (i, line) in text.split('\n').enumerate() {
-        let is_end = |c| matches!(c, "endlink" | "c" | "p" | "b" | "e" | "em" | "a");
+        let is_text = |c| matches!(c, "endlink" | "c" | "p" | "b" | "e" | "em" | "a" | "link");
         // Its text ends with the paragraph.
         if i > 0
             && (line.trim().is_empty()
-                || command(line.trim_start()).is_some_and(|c| !is_end(c))
+                || command(line.trim_start()).is_some_and(|c| !is_text(c))
                 || Code::default().holds(line))
         {
             break;
         }
         end += line.len() + usize::from(i > 0);
         let mut rest = line;
-        while let Some(at) = find_command(rest, if open { "endlink" } else { "link" }) {
-            open = !open;
-            rest = &rest[at + 1..];
-        }
-        // Up to the last line that closes what the one before left open.
-        if i == 0 || !open {
-            len = end;
+        loop {
+            let next = find_command(rest, "link");
+            let close = end_of_link(rest).filter(|_| open);
+            match (next, close) {
+                (Some(next), None) => {
+                    open = true;
+                    rest = &rest[next + 1..];
+                }
+                (next, Some(close)) if next.is_none_or(|next| close < next) => {
+                    open = false;
+                    rest = &rest[close + 1..];
+                }
+                // Another link starts first.
+                (Some(next), Some(_)) => rest = &rest[next + 1..],
+                _ => break,
+            }
         }
         if !open {
-            break;
+            return Ok(end);
         }
     }
-    len
+    Err(end)
+}
+
+/// Where the first `\endlink` is in `text`, which may follow a word
+/// directly.
+fn end_of_link(text: &str) -> Option<usize> {
+    text.match_indices(['\\', '@'])
+        .map(|(at, _)| at)
+        .find(|&at| command(&text[at..]) == Some("endlink"))
 }
 
 /// What closes a code block.
@@ -860,25 +889,28 @@ impl Builder<'_> {
                 {
                     let used = 2 + title.split(' ').count();
                     let end = end + title.len() + 3;
-                    return Some((end, reference(name, Some(title.trim().to_owned())), used));
+                    let title = Some(title.trim().to_owned());
+                    return Some((end, reference(without_parameters(name), title), used));
                 }
-                Some((end, reference(name, None), 2))
+                let target = without_parameters(name);
+                let title = (target != name).then(|| name.to_owned());
+                Some((end, reference(target, title), 2))
             }
-            (Some("link"), Some(&(_, target))) => {
-                // The text runs to `\endlink`.
-                let close = (i + 2..words.len()).find(|&j| {
-                    let w = words[j].1;
-                    w.strip_prefix('\\')
-                        .or_else(|| w.strip_prefix('@'))
-                        .is_some_and(|c| {
-                            c.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']) == "endlink"
-                        })
-                })?;
-                let title = line[words[i + 2].0..words[close].0].trim();
-                let title = (!title.is_empty())
-                    .then(|| title.split_whitespace().collect::<Vec<_>>().join(" "));
-                // `\endlink` is 8 bytes.
-                Some((words[close].0 + 8, reference(target, title), close + 1 - i))
+            (Some("link"), Some(&(at, target))) => {
+                // The text runs to `\endlink`, before another link.
+                let close = at + end_of_link(&line[at..])?;
+                if find_command(&line[at..close], "link").is_some() {
+                    return None;
+                }
+                let target = &line[at..close.min(at + target.len())];
+                if target.is_empty() {
+                    return None;
+                }
+                let title: Vec<&str> = line[at + target.len()..close].split_whitespace().collect();
+                let title = (!title.is_empty()).then(|| title.join(" "));
+                let end = close + "\\endlink".len();
+                let used = words[i..].iter().take_while(|(at, _)| *at < end).count();
+                Some((end, reference(target, title), used))
             }
             _ => {
                 let name = word.strip_prefix('#')?;
@@ -892,16 +924,25 @@ impl Builder<'_> {
     }
 }
 
+/// The name `name` without the parameters of an overload (`f(int)`).
+fn without_parameters(name: &str) -> &str {
+    if name.ends_with("()") || !name.ends_with(')') {
+        return name;
+    }
+    let from = name.find("operator()").map_or(0, |at| at + 10);
+    name[from..].find('(').map_or(name, |at| &name[..from + at])
+}
+
 /// A word without its trailing punctuation, and that punctuation.
 fn split_punct(word: &str) -> (&str, &str) {
     let base = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     // `name()` keeps its parentheses; a closing one of a parenthesis
     // around it does not.
-    let end = if base.ends_with("()") {
-        base.len()
-    } else {
-        base.trim_end_matches(')').len()
-    };
+    let mut end = base.len();
+    let count = |text: &str, c| text.matches(c).count();
+    while word[..end].ends_with(')') && count(&word[..end], ')') > count(&word[..end], '(') {
+        end -= 1;
+    }
     (&word[..end], &word[end..])
 }
 
