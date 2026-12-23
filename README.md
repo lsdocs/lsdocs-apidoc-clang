@@ -47,7 +47,9 @@ groups = { helpers = ["geo::to_*"] }
 
 `\ingroup a b` names several groups, `\group name` one whose name may hold
 spaces. `c:auto-group` places a group's C items. Doxygen's group
-definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
+definitions (`\defgroup`, `\addtogroup`, `\{`) are not read: a comment
+that holds one is no item's, nor is one with `\file`, `\dir`, `\page`,
+`\mainpage` or `\name`, even right above a declaration or its comment.
 
 ## Known limitations
 

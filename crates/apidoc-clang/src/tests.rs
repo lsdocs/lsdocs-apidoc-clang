@@ -1176,6 +1176,71 @@ fn comments_are_doxygens() {
     assert_eq!(Lang::Cpp.doc_style(), DocStyle::Doxygen);
 }
 
+/// libclang joins a comment to the one right above it, and takes one of
+/// a group or file for the declaration's below it.
+#[test]
+fn comments_of_other_things_are_not_the_items() {
+    for (comment, expected) in [
+        (
+            "/** \\defgroup io Input\n * Its text.\n * \\ingroup all */\n/** Doc. */",
+            Some("Doc."),
+        ),
+        ("/** @file\n * The file. */\n/** Doc. */", Some("Doc.")),
+        (
+            "/** \\addtogroup io\n * @{ */\n/// Doc.\n/// More.",
+            Some("Doc.\nMore."),
+        ),
+        ("/// \\page p Page\n/// Text.\n/** Doc. */", Some("Doc.")),
+        ("/** \\defgroup io Input */", None),
+        ("/// \\name Section\n/// Its text.", None),
+        // A brace of a group is no text.
+        ("///@{\n/// Doc.", Some("Doc.")),
+        ("/** Doc.\n * @} */", Some("Doc.")),
+        // The item's own comments are all kept.
+        ("/** Brief. */\n/** Details. */", Some("Brief.\nDetails.")),
+        (
+            "/** Has \\defgroup in it. */",
+            Some("Has \\defgroup in it."),
+        ),
+        (
+            "/**\n * \\code\n * \\defgroup x X\n * @{\n * \\endcode\n */",
+            Some("\\code\n\\defgroup x X\n@{\n\\endcode"),
+        ),
+    ] {
+        let (item, dir) = doc_nodes("others", "h.h", comment);
+        assert_eq!(item.docs.as_deref(), expected, "{comment}");
+        let source = std::fs::read_to_string(dir.0.join("h.h")).unwrap();
+        for span in &item.docs_map {
+            let text = &expected.unwrap()[span.text[0] as usize..span.text[1] as usize];
+            assert_eq!(
+                text,
+                &source[span.source[0] as usize..span.source[1] as usize]
+            );
+        }
+        assert_eq!(item.docs_map.is_empty(), expected.is_none(), "{comment}");
+        // A macro's comment is found another way.
+        let (_, dir) = doc_nodes("others-macro", "h.h", &format!("{comment}\n#define M 1\n"));
+        let found = dir.extract(json!({"paths": ["h.h"]}));
+        let docs = find(&found.items, "M").docs.clone();
+        assert!(!docs.unwrap_or_default().contains("Its text"), "{comment}");
+    }
+}
+
+/// A comment's lines are found in it, not in the one joined to it.
+#[test]
+fn joined_comments_are_placed_apart() {
+    let (item, dir) = doc_nodes(
+        "apart",
+        "h.h",
+        "/** \\defgroup io\n * Same. */\n/** Same. */",
+    );
+    let source = std::fs::read_to_string(dir.0.join("h.h")).unwrap();
+    assert_eq!(
+        item.docs_map[0].source[0] as usize,
+        source.rfind("Same.").unwrap()
+    );
+}
+
 #[test]
 fn docs_map_covers_tokens_and_runs() {
     let comment = "/**\n * See \\ref add here.\n * \\code\n * int x;\n * \\endcode\n */";
