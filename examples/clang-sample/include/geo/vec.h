@@ -15,16 +15,25 @@ extern "C" {
 /** The largest length. */
 #define VEC_MAX 1024
 
-/** A vector of numbers. */
+/**
+ * A vector of numbers.
+ * \ingroup types
+ */
 typedef struct {
     double *data; /**< The numbers. */
     size_t len;   /**< How many. */
 } vec_t;
 
-/** An opaque handle to a vector pool. */
+/**
+ * An opaque handle to a vector pool.
+ * \ingroup types
+ */
 typedef struct vec_pool vec_pool;
 
-/** How a vector is ordered. */
+/**
+ * How a vector is ordered.
+ * \ingroup types
+ */
 enum vec_order {
     VEC_ASC,  /**< Smallest first. */
     VEC_DESC, /**< Largest first. */
@@ -39,16 +48,26 @@ enum { VEC_SORTED = 1, VEC_UNIQUE = 2 };
  * \param len How many numbers; at most #VEC_MAX.
  * \return A vector of \p len zeros, or `NULL` when out of memory.
  * \sa vec_free
+ * \ingroup functions
  */
 vec_t *vec_new(size_t len);
 
-/** Frees a vector made by vec_new(). */
+/**
+ * Frees a vector made by vec_new().
+ * \ingroup functions
+ */
 void vec_free(vec_t *v);
 
-/** Sorts it, see \ref vec_order. */
+/**
+ * Sorts it, see \ref vec_order.
+ * \ingroup functions
+ */
 void vec_sort(vec_t *v, enum vec_order order);
 
-/** A callback over numbers. */
+/**
+ * A callback over numbers.
+ * \ingroup types
+ */
 typedef int (*vec_visit)(double value, void *data);
 
 /** How many vectors there are. */

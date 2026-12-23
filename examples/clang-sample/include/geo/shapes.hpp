@@ -14,6 +14,7 @@
 namespace geo {
 
 /// Ways to paint.
+/// @ingroup shapes
 enum class Color : unsigned char {
     Red = 1,   ///< Warm.
     Green,     ///< Calm.
@@ -23,6 +24,7 @@ enum class Color : unsigned char {
 /// A point in the plane.
 ///
 /// Points are values: copy them freely.
+/// @ingroup shapes
 struct Point {
     double x = 0;  ///< Across.
     double y = 0;  ///< Up.
@@ -35,6 +37,7 @@ struct Point {
  * Anything with an area, see @ref Circle.
  *
  * Derive from it and implement @c area().
+ * @ingroup shapes
  */
 class Shape {
 public:
@@ -72,6 +75,7 @@ private:
 };
 
 /// A round shape.
+/// @ingroup shapes
 class Circle final : public Shape {
 public:
     /**
@@ -99,6 +103,7 @@ private:
  * @param last Past the last.
  * @return The largest, or `last` if there are none.
  * @deprecated Use @ref largest_of instead.
+ * @ingroup functions
  */
 template <typename It>
 It largest(It first, It last);
@@ -109,10 +114,12 @@ It largest(It first, It last);
  * @param shapes The shapes.
  * @param count How many.
  * @return The largest, or a null pointer if there are none.
+ * @ingroup functions
  */
 Shape *largest_of(Shape *const *shapes, unsigned long count);
 
 /// A list of things.
+/// @ingroup collections
 template <typename T>
 struct List {
     T *items;            ///< The things.
@@ -120,9 +127,11 @@ struct List {
 };
 
 /// Shapes, by pointer.
+/// @ingroup collections
 using Registry = List<Shape *>;
 
 /// How many sides a regular shape has.
+/// @ingroup collections
 template <int N>
 struct Sides {
     /// The number.

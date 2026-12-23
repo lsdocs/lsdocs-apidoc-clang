@@ -2,3 +2,6 @@ paths = [
     { path = "../examples/clang-sample/include/geo/vec.h", module = "geo/vec" },
     { path = "../examples/clang-sample/include/geo/shapes.hpp", module = "geo/shapes" },
 ]
+
+[groups]
+constants = ["vec_count", "VEC_SORTED", "VEC_UNIQUE", "VEC_MAX", "geo::pi", "GEO_*"]
