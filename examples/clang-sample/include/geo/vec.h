@@ -8,6 +8,9 @@
 
 #include <stddef.h>
 
+/** \defgroup types Types */
+/** \defgroup functions Functions */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
