@@ -46,10 +46,48 @@ groups = { helpers = ["geo::to_*"] }
 ```
 
 `\ingroup a b` names several groups, `\group name` one whose name may hold
-spaces. `c:auto-group` places a group's C items. Doxygen's group
-definitions (`\defgroup`, `\addtogroup`, `\{`) are not read: a comment
-that holds one is no item's, nor is one with `\file`, `\dir`, `\page`,
-`\mainpage` or `\name`, even right above a declaration or its comment.
+spaces. `c:auto-group` places a group's C items.
+
+The items between `@{` and `@}` are in the group the braces open:
+
+```cpp
+/** \defgroup helpers Helpers
+ * @{ */
+double to_px(double mm);
+double to_mm(double px);
+/** @} */
+```
+
+A group has a name only: the title and text of a `\defgroup` are not shown.
+The comment that defines a group is no item's, nor is one with `\file`,
+`\dir`, `\page`, `\mainpage` or `\name`, even right above a declaration
+or its comment.
+
+## Documentation from elsewhere
+
+A comment that names an item documents that item, wherever it is in the
+header:
+
+```cpp
+/** \fn double to_px(double mm)
+ * Converts to pixels.
+ */
+```
+
+`\var`, `\def`, `\typedef`, `\class`, `\struct`, `\union`, `\enum`,
+`\namespace` and `\concept` do the same. A name the header does not declare
+is a warning.
+
+`\copydoc name` puts in the documentation of another item, `\copybrief name`
+its first paragraph and `\copydetails name` the rest.
+
+## What is left out
+
+What is between `\cond` and `\endcond` is private, be it declarations or
+part of a comment: it is shown only with the setting `private`. The same
+goes for an item with `\private`, and for the text from `\internal` to
+`\endinternal`. An overload that is private is left out of the others'
+signatures.
 
 ## Known limitations
 
@@ -59,14 +97,13 @@ that holds one is no item's, nor is one with `\file`, `\dir`, `\page`,
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented
-  overload's comment only. A group tag counts in any overload's.
+  overload's comment only, also for `\copydoc f(char)`. A group tag
+  counts in any overload's.
 - Template specializations are left out.
 - A header held by several entries is named by the outermost one, and
   only directories no other directory holds are include directories: a
   nested entry sets its `language`, `doc_format` and `doc_style` and
   nothing else.
-- Doxygen's `\ref name "title"` form is not read: the quoted title stays
-  text. A `\link ... \endlink` across lines is not read.
 - Doxygen's markup (`\c`, `\code`) is read by parser-myst alone: with
   another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`

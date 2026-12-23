@@ -70,8 +70,9 @@
 //!   aliases and typedefs (a typedef of an anonymous struct is that
 //!   struct), and macros (include guards aside). Private and protected
 //!   members are private or protected; so are `detail` namespaces and
-//!   items whose comment has `\private`, or is all `\internal`. Overloads
-//!   are one item with each signature.
+//!   items whose comment has `\private`, or is all `\internal`, or that
+//!   are between `\cond` and `\endcond`. Overloads are one item with each
+//!   signature; those that are private are left out of it.
 //! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
 //!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
 //!   `\return`, `\throws` and the like as sections and Doxygen's markup
@@ -83,9 +84,16 @@
 //!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
 //!   The text from `\internal` to `\endinternal`, or to the end of the
 //!   comment, is shown only with the setting `private`.
+//! - **Documentation from elsewhere:** a comment with `\fn`, `\var`,
+//!   `\def`, `\typedef`, `\class`, `\struct`, `\union`, `\enum`,
+//!   `\namespace` or `\concept` documents the item it names, wherever it
+//!   is in the header. `\copydoc name`, `\copybrief name` and
+//!   `\copydetails name` put in another item's documentation.
 //! - **Groups:** `\ingroup a b` (or `\group name`, for a name with spaces)
-//!   on a line of its own puts the item in groups, which `c:auto-group` and
-//!   `cpp:auto-group` place, each those of its domain.
+//!   on a line of its own puts the item in groups, and so does being
+//!   between the `@{` and `@}` of a `\defgroup` or `\addtogroup`.
+//!   `c:auto-group` and `cpp:auto-group` place them, each those of its
+//!   domain.
 //! - **The `c` domain:** directives `c:header`, `c:function`,
 //!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
 //!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
@@ -108,6 +116,7 @@
 //! `groups`, and `primary`, which names `c` or `cpp`).
 
 mod extract;
+mod marks;
 #[cfg(test)]
 mod tests;
 mod text;
