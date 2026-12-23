@@ -1752,22 +1752,33 @@ async fn group_tag_is_read_and_removed() {
 /// many libraries do; one that is all macro is not the header's text.
 #[test]
 fn declarations_that_start_with_a_macro() {
-    let source = "#define API __declspec(dllexport)\n#define EXTERN extern\n#define OF(t) t\n#define MAKE(n) int n(void);\n\
-                  /// One.\nAPI int one(int a);\n/// Two.\nEXTERN int two;\n/// Three.\nOF(int) three(void);\nMAKE(four)\n\
-                  /// Five.\nEXTERN OF(int) five(void);\nstruct S { /** Six. */ OF(int) six; };\n";
-    let dir = Headers::new("macro-first", &[("a.h", source)]);
-    let found = dir.extract(json!({"paths": ["."]}));
-    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
-    for (path, docs, signature) in [
-        ("one", "One.", "API int one(int a)"),
-        ("two", "Two.", "EXTERN int two"),
-        ("three", "Three.", "OF(int) three(void)"),
-        ("five", "Five.", "EXTERN OF(int) five(void)"),
-        ("S::six", "Six.", "OF(int) six"),
+    // clang has `__declspec` for Windows alone.
+    for (target, export) in [
+        ("x86_64-pc-windows-msvc", "__declspec(dllexport)"),
+        (
+            "x86_64-unknown-linux-gnu",
+            "__attribute__((visibility(\"default\")))",
+        ),
     ] {
-        let item = find(&found.items, path);
-        assert_eq!(item.docs.as_deref(), Some(docs));
-        assert_eq!(sig(Lang::C, &found.items, path), signature);
+        let source = format!(
+            "#define API {export}\n#define EXTERN extern\n#define OF(t) t\n#define MAKE(n) int n(void);\n\
+             /// One.\nAPI int one(int a);\n/// Two.\nEXTERN int two;\n/// Three.\nOF(int) three(void);\nMAKE(four)\n\
+             /// Five.\nEXTERN OF(int) five(void);\nstruct S {{ /** Six. */ OF(int) six; }};\n"
+        );
+        let dir = Headers::new("macro-first", &[("a.h", &source)]);
+        let found = dir.extract(json!({"paths": ["."], "args": [format!("--target={target}")]}));
+        assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+        for (path, docs, signature) in [
+            ("one", "One.", "API int one(int a)"),
+            ("two", "Two.", "EXTERN int two"),
+            ("three", "Three.", "OF(int) three(void)"),
+            ("five", "Five.", "EXTERN OF(int) five(void)"),
+            ("S::six", "Six.", "OF(int) six"),
+        ] {
+            let item = find(&found.items, path);
+            assert_eq!(item.docs.as_deref(), Some(docs), "{target}");
+            assert_eq!(sig(Lang::C, &found.items, path), signature, "{target}");
+        }
+        assert!(!found.items[0].walk().iter().any(|i| i.name() == "four"));
     }
-    assert!(!found.items[0].walk().iter().any(|i| i.name() == "four"));
 }
