@@ -361,31 +361,113 @@ fn comments(raw: &str) -> Vec<Vec<Line<'_>>> {
     out
 }
 
-/// The lines of the comments in `raw` that are the documentation of what
-/// is below them. libclang joins comments with nothing between them, and
-/// one may document something else ([`ELSEWHERE`]).
-fn own_lines(raw: &str) -> Vec<Line<'_>> {
-    comments(raw)
-        .into_iter()
-        .filter_map(|lines| {
+/// The comments of a declaration.
+#[derive(Debug, Default)]
+struct Own<'a> {
+    /// Their lines, and whether each is internal.
+    lines: Vec<(Line<'a>, bool)>,
+    /// Whether `\internal` starts a line of them.
+    internal: bool,
+    /// Whether `\private` starts a line of them.
+    private: bool,
+}
+
+impl<'a> Own<'a> {
+    /// The comments in `raw` that are the documentation of what is below
+    /// them. libclang joins comments with nothing between them, and one
+    /// may document something else ([`ELSEWHERE`]).
+    fn read(raw: &'a str) -> Self {
+        let mut own = Self::default();
+        for lines in comments(raw) {
+            let elsewhere = |line: &str| {
+                command(line.trim_start()).is_some_and(|name| ELSEWHERE.contains(&name))
+            };
             let mut code = Code::default();
-            let mut own = Vec::new();
-            for (at, line) in lines {
-                if !code.holds(line) {
-                    if command(line.trim_start()).is_some_and(|c| ELSEWHERE.contains(&c)) {
-                        return None;
-                    }
-                    // The braces around a group's members.
-                    if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
-                        continue;
-                    }
-                }
-                own.push((at, line));
+            if !lines.iter().any(|(_, l)| !code.holds(l) && elsewhere(l)) {
+                own.add(lines);
             }
-            Some(own)
+        }
+        own
+    }
+
+    /// Adds the lines of one comment: `\internal` ends with it.
+    fn add(&mut self, lines: Vec<Line<'a>>) {
+        let mut code = Code::default();
+        let mut internal = false;
+        for (mut at, mut line) in lines {
+            // The commands it starts with, which code may follow.
+            while !code.around(line) {
+                let start = indent(line);
+                let Some(name) = command(&line[start..]) else {
+                    break;
+                };
+                match name {
+                    "private" => self.private = true,
+                    "internal" if !internal => {
+                        self.internal = true;
+                        internal = true;
+                    }
+                    "endinternal" if internal => internal = false,
+                    _ => break,
+                }
+                let end = start + 1 + name.len();
+                (at, line) = (at + end, &line[end..]);
+            }
+            if code.holds(line) {
+                self.lines.push(((at, line), internal));
+                continue;
+            }
+            // The braces around a group's members.
+            if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
+                continue;
+            }
+            // A group tag is about the item, wherever it is.
+            if matches!(command(line.trim_start()), Some("ingroup" | "group")) {
+                self.lines.push(((at, line), false));
+                continue;
+            }
+            let mut split = false;
+            loop {
+                let name = if internal { "endinternal" } else { "internal" };
+                let Some(found) = find_command(line, name) else {
+                    if !(split && line.trim().is_empty()) {
+                        self.lines.push(((at, line), internal));
+                    }
+                    break;
+                };
+                self.lines.push(((at, line[..found].trim_end()), internal));
+                split = true;
+                internal = !internal;
+                let end = found + 1 + name.len();
+                (at, line) = (at + end, &line[end..]);
+            }
+        }
+    }
+
+    /// The lines to show, with the internal ones if `internal`.
+    fn shown(self, internal: bool) -> Vec<Line<'a>> {
+        self.lines
+            .into_iter()
+            .filter(|&(_, is_internal)| internal || !is_internal)
+            .map(|(line, _)| line)
+            .collect()
+    }
+}
+
+/// Whether the comment `raw` makes its declaration private: by a line
+/// starting with `\private`, or with `\internal` if there is no text
+/// before or none after it, which then is about the declaration itself.
+pub(crate) fn is_private(raw: &str) -> bool {
+    let own = Own::read(raw);
+    let says = |internal: bool| {
+        own.lines.iter().any(|((_, line), of)| {
+            let text = line.trim_start();
+            *of == internal
+                && !text.is_empty()
+                && !command(text).is_some_and(|name| NO_PROSE.contains(&name))
         })
-        .flatten()
-        .collect()
+    };
+    own.private || own.internal && !(says(false) && says(true))
 }
 
 /// The commands whose comment documents what they name: a file, a page, a
@@ -401,15 +483,68 @@ const ELSEWHERE: [&str; 8] = [
     "name",
 ];
 
+/// The commands that start a line saying nothing of the item: its groups,
+/// and what declaration the comment is of.
+const NO_PROSE: [&str; 13] = [
+    "ingroup",
+    "group",
+    "fn",
+    "var",
+    "def",
+    "typedef",
+    "class",
+    "struct",
+    "union",
+    "enum",
+    "namespace",
+    "concept",
+    "headerfile",
+];
+
+/// Where the command `name` is in `line`: a word of its own, not in
+/// inline code.
+fn find_command(line: &str, name: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(found) = line[at..].find(['`', '\\', '@']) {
+        let start = at + found;
+        let rest = &line[start..];
+        let ticks = rest.len() - rest.trim_start_matches('`').len();
+        if ticks > 0 {
+            at = start + ticks;
+            // To the next run of as many; without one they are text.
+            let mut from = at;
+            while let Some(next) = line[from..].find('`') {
+                let run = &line[from + next..];
+                let len = run.len() - run.trim_start_matches('`').len();
+                from += next + len;
+                if len == ticks {
+                    at = from;
+                    break;
+                }
+            }
+            continue;
+        }
+        if command(rest) == Some(name)
+            && (start == 0 || line[..start].ends_with(char::is_whitespace))
+        {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
+}
+
 /// The comment `raw` without its markers (see [`comments`]), dedented.
-pub(crate) fn strip(raw: &str) -> String {
+#[cfg(test)]
+fn strip(raw: &str) -> String {
     let lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
     dedent(&lines)
 }
 
-/// [`strip`], for the comment of a declaration (see [`own_lines`]).
-pub(crate) fn strip_own(raw: &str) -> String {
-    dedent(&own_lines(raw))
+/// The comment `raw` of a declaration (see [`Own`]) without its markers,
+/// dedented, with its internal text if `internal`.
+pub(crate) fn strip_own(raw: &str, internal: bool) -> String {
+    dedent(&Own::read(raw).shown(internal))
 }
 
 /// `lines` joined, without the indentation all share and blank lines
@@ -503,6 +638,11 @@ struct Code {
 }
 
 impl Code {
+    /// Whether `line`, the next one, is in a code block opened before it.
+    fn around(&self, line: &str) -> bool {
+        self.open.is_some_and(|(_, item)| !leaves_item(item, line))
+    }
+
     /// Whether `line`, the next one, is in a code block, or opens or
     /// closes one.
     fn holds(&mut self, line: &str) -> bool {
@@ -715,6 +855,10 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
         let end = i;
         loop {
             let l = lines.get(i)?.trim_start();
+            if i < end && l.contains("*/") {
+                // The last line's is the comment of a declaration on it.
+                return None;
+            }
             if l.starts_with("/**") || l.starts_with("/*!") {
                 return Some(lines[i..=end].join("\n"));
             }
@@ -740,7 +884,7 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
 
 /// The file's documentation: the doc comment holding `@file` (or
 /// `\file`), without that line.
-pub(crate) fn file_comment(source: &str) -> Option<String> {
+pub(crate) fn file_comment(source: &str, internal: bool) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
     let at = lines
         .iter()
@@ -767,12 +911,13 @@ pub(crate) fn file_comment(source: &str) -> Option<String> {
         }
     }
     let block = lines.get(start..=end.min(lines.len().saturating_sub(1)))?;
-    let stripped = strip(&block.join("\n"));
-    let mut lines: Vec<&str> = stripped.lines().collect();
-    lines.remove(lines.iter().position(|l| is_file_line(l))?);
-    let text = lines.join("\n");
-    let text = text.trim_matches('\n');
-    (!text.is_empty()).then(|| text.to_owned())
+    let block = block.join("\n");
+    let mut lines: Vec<Line<'_>> = comments(&block).into_iter().flatten().collect();
+    lines.remove(lines.iter().position(|(_, l)| is_file_line(l))?);
+    let mut own = Own::default();
+    own.add(lines);
+    let text = dedent(&own.shown(internal));
+    (!text.is_empty()).then_some(text)
 }
 
 /// Whether `line`, without comment markers, is a `@file` command.
@@ -784,11 +929,11 @@ fn is_file_line(line: &str) -> bool {
 /// starts in the comment at `from..to` of `source`. Each line must be, in
 /// order, the stripped content of a comment line there; empty otherwise:
 /// the text isn't the source's.
-pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32> {
+pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str, internal: bool) -> Vec<u32> {
     let Some(region) = source.get(from..to) else {
         return Vec::new();
     };
-    let mut lines = own_lines(region).into_iter();
+    let mut lines = Own::read(region).shown(internal).into_iter();
     let mut out = Vec::new();
     for want in docs.lines() {
         let Some((at, line)) = lines.find(|(_, l)| l.trim() == want.trim()) else {
@@ -812,9 +957,10 @@ pub(crate) fn map(
     from: usize,
     to: usize,
     stripped: &str,
+    internal: bool,
     converted: &Converted,
 ) -> Vec<DocSpan> {
-    let placed = place(source, from, to, stripped);
+    let placed = place(source, from, to, stripped, internal);
     if placed.is_empty() {
         return Vec::new();
     }
@@ -854,7 +1000,7 @@ mod tests {
     #[test]
     fn place_skips_the_comment_marker() {
         let source = "/**\n * Options:\n * * fast\n * * *\n */\n";
-        let found = place(source, 0, source.len(), "Options:\n* fast\n* *");
+        let found = place(source, 0, source.len(), "Options:\n* fast\n* *", false);
         assert_eq!(found, [7, 19, 29]);
         assert_eq!(&source[19..25], "* fast");
         // A rule of stars: `find` would match the marker's `*` first.
@@ -893,14 +1039,14 @@ mod tests {
             assert_eq!(stripped, expected);
             // Every line is found where it is.
             let source = format!("int a;\n{raw}\nint b;");
-            let placed = place(&source, 7, 7 + raw.len(), &stripped);
+            let placed = place(&source, 7, 7 + raw.len(), &stripped, false);
             assert_eq!(placed.len(), stripped.lines().count(), "{raw}");
             for (line, at) in stripped.lines().zip(placed) {
                 assert!(source[at as usize..].starts_with(line.trim_start()));
             }
         }
         assert_eq!(
-            file_comment("/** @file\n   Sums:\n     x\n*/\nint y;\n").as_deref(),
+            file_comment("/** @file\n   Sums:\n     x\n*/\nint y;\n", false).as_deref(),
             Some("Sums:\n  x")
         );
     }
@@ -940,7 +1086,7 @@ mod tests {
         );
         assert_eq!(comment_above(source, 1), None);
         assert_eq!(
-            file_comment("/**\n * @file\n * The file.\n */\nint x;\n").as_deref(),
+            file_comment("/**\n * @file\n * The file.\n */\nint x;\n", false).as_deref(),
             Some("The file.")
         );
     }

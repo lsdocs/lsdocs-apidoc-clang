@@ -70,8 +70,8 @@
 //!   aliases and typedefs (a typedef of an anonymous struct is that
 //!   struct), and macros (include guards aside). Private and protected
 //!   members are private or protected; so are `detail` namespaces and
-//!   comments tagged `@internal`. Overloads are one item with each
-//!   signature.
+//!   items whose comment has `\private`, or is all `\internal`. Overloads
+//!   are one item with each signature.
 //! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
 //!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
 //!   `\return`, `\throws` and the like as sections and Doxygen's markup
@@ -81,6 +81,8 @@
 //!   header's domain with any parser. A code block without a language is
 //!   in the header's. A header's `@file` comment documents the
 //!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
+//!   The text from `\internal` to `\endinternal`, or to the end of the
+//!   comment, is shown only with the setting `private`.
 //! - **Groups:** `\ingroup a b` (or `\group name`, for a name with spaces)
 //!   on a line of its own puts the item in groups, which `c:auto-group` and
 //!   `cpp:auto-group` place, each those of its domain.
