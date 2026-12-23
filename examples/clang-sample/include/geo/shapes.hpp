@@ -5,6 +5,10 @@
 
 #pragma once
 
+/// @defgroup shapes Shapes
+
+/// @defgroup collections Collections
+
 /// Paints with a color.
 #define GEO_PAINT(shape, color) ((shape).paint(color))
 
