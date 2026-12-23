@@ -1226,6 +1226,152 @@ fn comments_of_other_things_are_not_the_items() {
     }
 }
 
+/// `\internal` hides the text up to `\endinternal` or the comment's end;
+/// `private = true` shows it.
+#[test]
+fn internal_text_is_hidden() {
+    use Visibility::{Private, Public};
+    for (comment, visibility, shown, whole) in [
+        (
+            "Adds.\n\\internal\nSlow.",
+            Public,
+            "Adds.",
+            "Adds.\n\nSlow.",
+        ),
+        (
+            "Adds.\n@internal\nSlow.\n@endinternal\n\\param x X.",
+            Public,
+            "Adds.\n\n\\param x X.",
+            "Adds.\n\nSlow.\n\n\\param x X.",
+        ),
+        ("Adds. \\internal Slow.", Public, "Adds.", "Adds.\nSlow."),
+        (
+            "Adds \\internal slowly \\endinternal up.",
+            Public,
+            "Adds\nup.",
+            "Adds\nslowly\nup.",
+        ),
+        // Nothing else is said of the item, or the command marks it.
+        ("\\internal\nSlow.", Private, "", "Slow."),
+        ("Adds.\n@internal", Private, "Adds.", "Adds."),
+        ("Adds.\n\\private", Private, "Adds.", "Adds."),
+        ("\\private Helper.", Private, "Helper.", "Helper."),
+        ("@private \\brief F.", Private, "\\brief F.", "\\brief F."),
+        // A command that is no prose says nothing of the item, and a
+        // group tag in internal text counts.
+        (
+            "\\ingroup g\n\\internal\nSlow.",
+            Private,
+            "\\ingroup g",
+            "\\ingroup g\n\nSlow.",
+        ),
+        (
+            "Adds.\n\\internal\nSlow.\n\\ingroup g",
+            Public,
+            "Adds.\n\\ingroup g",
+            "Adds.\n\nSlow.\n\\ingroup g",
+        ),
+        (
+            "\\internal \\code\nx();\n\\endcode",
+            Private,
+            "",
+            "\\code\nx();\n\\endcode",
+        ),
+        ("It`s. \\internal Slow.", Public, "It`s.", "It`s.\nSlow."),
+        // Not on a line of its own, it does not mark the item.
+        ("Adds. @internal", Public, "Adds.", "Adds."),
+        // Mentioned only.
+        (
+            "Has `\\internal` text.",
+            Public,
+            "Has `\\internal` text.",
+            "Has `\\internal` text.",
+        ),
+        (
+            "A.\n\\code\n\\internal\n\\private\n\\endcode",
+            Public,
+            "A.\n\\code\n\\internal\n\\private\n\\endcode",
+            "A.\n\\code\n\\internal\n\\private\n\\endcode",
+        ),
+        (
+            "In C:\\internal\\x.",
+            Public,
+            "In C:\\internal\\x.",
+            "In C:\\internal\\x.",
+        ),
+        (
+            "A \\privatesection.",
+            Public,
+            "A \\privatesection.",
+            "A \\privatesection.",
+        ),
+    ] {
+        let file = format!("{}\nvoid f(void);\n{0}\n#define M 1\n", starred(comment));
+        let dir = Headers::new("internal", &[("h.h", &file)]);
+        for (private, expected) in [(false, shown), (true, whole)] {
+            let found = dir.extract(json!({"paths": ["h.h"], "private": private}));
+            for name in ["f", "M"] {
+                let item = find(&found.items, name);
+                assert_eq!(item.visibility, visibility, "{name}: {comment}");
+                assert_eq!(
+                    item.docs.as_deref().unwrap_or_default(),
+                    expected,
+                    "{name}: {comment}"
+                );
+                for span in &item.docs_map {
+                    assert_eq!(
+                        &expected[span.text[0] as usize..span.text[1] as usize],
+                        &file[span.source[0] as usize..span.source[1] as usize],
+                        "{name}: {comment}"
+                    );
+                }
+                assert_eq!(item.docs_map.is_empty(), expected.is_empty(), "{comment}");
+            }
+        }
+    }
+}
+
+/// An opaque type, a namespace and the member above a macro.
+#[test]
+fn private_marks_of_other_declarations() {
+    let dir = Headers::new(
+        "private-marks",
+        &[(
+            "h.hpp",
+            "/** \\private */\nstruct opaque;\nnamespace n { int a; }\n/** \\private */\nnamespace n { int b; }\n/** \\private\n * Old. */\nint old;\nint t; /**< T. */\n#define M 1\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["h.hpp"], "private": true}));
+    for name in ["opaque", "n"] {
+        assert_eq!(
+            find(&found.items, name).visibility,
+            Visibility::Private,
+            "{name}"
+        );
+    }
+    let of_macro = find(&found.items, "M");
+    assert_eq!(of_macro.docs, None);
+    assert_eq!(of_macro.visibility, Visibility::Public);
+}
+
+/// `\internal` ends with its comment; a header's own may have one too.
+#[test]
+fn internal_text_of_joined_and_file_comments() {
+    let dir = Headers::new(
+        "internal-parts",
+        &[(
+            "h.h",
+            "/** @file\n * The file.\n * \\internal\n * Secret. */\n\n/** Brief.\n * \\internal\n * Slow. */\n/** Details.\n * More. */\nvoid f(void);\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["h.h"]}));
+    assert_eq!(found.items[0].docs.as_deref(), Some("The file."));
+    assert_eq!(
+        find(&found.items, "f").docs.as_deref(),
+        Some("Brief.\nDetails.\nMore.")
+    );
+}
+
 /// A comment's lines are found in it, not in the one joined to it.
 #[test]
 fn joined_comments_are_placed_apart() {

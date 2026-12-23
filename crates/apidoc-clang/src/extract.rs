@@ -85,6 +85,8 @@ pub(crate) struct Settings {
     /// Header extensions (without the dot) and their languages, over the
     /// defaults.
     extensions: BTreeMap<String, Lang>,
+    /// Whether to show internal text: the framework's `private`.
+    internal: bool,
 }
 
 impl Settings {
@@ -136,6 +138,7 @@ impl Settings {
         }
         Ok(Self {
             entries,
+            internal: options.get("private").and_then(Value::as_bool) == Some(true),
             args: strings("args")?,
             c_args: strings("c_args")?,
             cpp_args: strings("cpp_args")?,
@@ -441,6 +444,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             lang,
             shown: &header.shown,
             source: &source,
+            internal: settings.internal,
             seen: &mut seen,
         };
         // The header is a module, not part of its members' names.
@@ -448,7 +452,9 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         item.domain = Some(lang.domain().to_owned());
         item.construct = Some("header".to_owned());
         item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
-        if let Some(doc) = text::file_comment(&source).and_then(|d| walker.doc(&d, None)) {
+        if let Some(doc) =
+            text::file_comment(&source, settings.internal).and_then(|d| walker.doc(&d, None))
+        {
             doc.set(&mut item);
         }
         item.location = Some(Location {
@@ -520,6 +526,9 @@ fn merge(items: &mut Vec<Item>, mut item: Item) {
         if existing.docs.is_none() {
             take_docs(existing, &mut item);
         }
+        if item.visibility == Visibility::Private {
+            existing.visibility = Visibility::Private;
+        }
         for member in item.members {
             merge(&mut existing.members, member);
         }
@@ -574,6 +583,8 @@ struct Walker<'a> {
     lang: Lang,
     shown: &'a str,
     source: &'a str,
+    /// Whether to show internal text.
+    internal: bool,
     /// Entities documented already (by USR), in any header:
     /// redeclarations are not.
     seen: &'a mut HashSet<String>,
@@ -589,7 +600,7 @@ impl Walker<'_> {
             return None;
         }
         let map = range
-            .map(|(from, to)| text::map(self.source, from, to, stripped, &converted))
+            .map(|(from, to)| text::map(self.source, from, to, stripped, self.internal, &converted))
             .unwrap_or_default();
         Some(Doc {
             text: converted.docs,
@@ -601,7 +612,10 @@ impl Walker<'_> {
     /// `entity`'s doc comment.
     fn comment(&self, entity: &Entity) -> Option<Doc> {
         let raw = entity.get_comment()?;
-        self.doc(&text::strip_own(&raw), self.comment_range(entity, &raw))
+        self.doc(
+            &text::strip_own(&raw, self.internal),
+            self.comment_range(entity, &raw),
+        )
     }
 
     /// Sets `item`'s docs to `entity`'s comment, with where they are (when
@@ -672,7 +686,9 @@ impl Walker<'_> {
                     item.signature = Some(text_signature(format!("namespace {name}")));
                     self.set_docs(&mut item, &child);
                     item.location = self.location(&child);
-                    if matches!(name.as_str(), "detail" | "details" | "internal" | "impl") {
+                    if matches!(name.as_str(), "detail" | "details" | "internal" | "impl")
+                        || is_private(&child)
+                    {
                         item.visibility = Visibility::Private;
                     }
                     item.members = members;
@@ -767,14 +783,7 @@ impl Walker<'_> {
             Some(Accessibility::Protected) => Visibility::Protected,
             _ => Visibility::Public,
         };
-        if item.docs.as_deref().is_some_and(|d| {
-            d.lines().any(|l| {
-                let t = l.trim_start();
-                ["@internal", "\\internal", "@private", "\\private"]
-                    .iter()
-                    .any(|tag| t.starts_with(tag))
-            })
-        }) {
+        if is_private(entity) {
             item.visibility = Visibility::Private;
         }
         item
@@ -793,7 +802,8 @@ impl Walker<'_> {
             // A declaration: documented if it is all there is (an opaque
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
-            if has_definition || self.comment(entity).is_none() {
+            let says = self.comment(entity).is_some() || is_private(entity);
+            if has_definition || !says {
                 return None;
             }
         }
@@ -1017,12 +1027,22 @@ impl Walker<'_> {
             let end = line_start(self.source, line);
             let first = raw.lines().next().unwrap_or_default();
             let range = self.source[..end].rfind(first).map(|from| (from, end));
-            if let Some(doc) = self.doc(&text::strip_own(&raw), range) {
+            if let Some(doc) = self.doc(&text::strip_own(&raw, self.internal), range) {
                 doc.set(&mut item);
+            }
+            if text::is_private(&raw) {
+                item.visibility = Visibility::Private;
             }
         }
         Some(item)
     }
+}
+
+/// Whether `entity`'s comment makes it private.
+fn is_private(entity: &Entity) -> bool {
+    entity
+        .get_comment()
+        .is_some_and(|raw| text::is_private(&raw))
 }
 
 /// A doc comment as an item holds it.
