@@ -233,52 +233,131 @@ pub(crate) fn cut(value: &str) -> String {
     }
 }
 
-/// A comment without its markers (`/**`, `*/`, leading `*`, `///`,
-/// `//!`, `///<`), dedented.
-pub(crate) fn strip(raw: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let mut l = line.trim_start();
-        let mut block_line = false;
-        for prefix in ["/**<", "/*!<", "/**", "/*!", "/*"] {
-            if let Some(rest) = l.strip_prefix(prefix) {
-                l = rest;
-                block_line = true;
-                break;
-            }
+/// What starts the lines of a block comment after its first.
+#[derive(Debug, Clone, Copy)]
+enum Margin {
+    /// A `*` marker, first at this column.
+    Star(usize),
+    /// This much indentation: the lines have no marker, and a `*` is text.
+    Indent(usize),
+}
+
+impl Margin {
+    /// The margin of `lines`, without the `*/`. The first with text tells
+    /// whether they have markers (`** bold **` is text, a rule of stars
+    /// tells nothing).
+    fn of<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let first = lines
+            .clone()
+            .map(|l| (indent(l), l.trim()))
+            .find(|(_, l)| l.len() < 2 && !l.is_empty() || l.contains(|c| c != '*'));
+        match first {
+            Some((at, l)) if l.starts_with('*') && !l.starts_with("**") => Self::Star(at),
+            _ => Self::Indent(
+                lines
+                    .filter(|l| !l.trim().is_empty())
+                    .map(indent)
+                    .min()
+                    .unwrap_or(0),
+            ),
         }
-        if !block_line {
-            for prefix in ["///<", "//!<", "///", "//!", "//"] {
-                if let Some(rest) = l.strip_prefix(prefix) {
-                    l = rest;
-                    break;
-                }
-            }
-        }
-        let l = l.trim_end();
-        let l = l.strip_suffix("*/").unwrap_or(l).trim_end();
-        // A block comment's continuation lines start with `*`.
-        let l = match l.trim_start().strip_prefix('*') {
-            Some(rest) if !rest.starts_with('*') => rest,
-            _ => l,
+    }
+}
+
+/// How many bytes of spaces and tabs `line` starts with.
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// The lines of the comment `raw` without their markers (`/**`, `*/`,
+/// leading `*`, `///`, `//!`, `///<`), and where each starts in it.
+fn contents(raw: &str) -> Vec<(usize, &str)> {
+    let mut at = 0;
+    let lines: Vec<(usize, &str)> = raw
+        .split('\n')
+        .map(|line| {
+            let start = at;
+            at += line.len() + 1;
+            (start, line.trim_end())
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut next = 0;
+    while let Some(&(at, line)) = lines.get(next) {
+        next += 1;
+        let text = line.trim_start();
+        let from = line.len() - text.len();
+        let marker = |markers: &[&str]| {
+            markers
+                .iter()
+                .find(|m| text.starts_with(**m))
+                .map(|m| from + m.len())
         };
-        lines.push(l.to_owned());
+        if !text.starts_with("/*") {
+            let skip = marker(&["///<", "//!<", "///", "//!", "//"]).unwrap_or(from);
+            out.push((at + skip, &line[skip..]));
+            continue;
+        }
+        // The lines of the block: to the one with the `*/`.
+        let first = next - 1;
+        if !text[2..].contains("*/") {
+            next = lines[next..]
+                .iter()
+                .position(|(_, l)| l.contains("*/"))
+                .map_or(lines.len(), |end| next + end + 1);
+        }
+        let open = |line: &'_ str| {
+            line.strip_suffix("*/")
+                .map_or(line.len(), |l| l.trim_end().len())
+        };
+        let margin = Margin::of(lines[first + 1..next].iter().map(|(_, l)| &l[..open(l)]));
+        let mut skip = marker(&["/**<", "/*!<", "/**", "/*!", "/*"]).unwrap_or(from);
+        for (i, &(at, line)) in lines[first..next].iter().enumerate() {
+            let end = open(line);
+            if i > 0 {
+                let indent = indent(&line[..end]);
+                let text = &line[indent..end.max(indent)];
+                skip = match margin {
+                    Margin::Star(_) if text.starts_with('*') && !text.starts_with("**") => {
+                        indent + 1
+                    }
+                    Margin::Star(column) => indent.min(column + 1),
+                    Margin::Indent(margin) => indent.min(margin),
+                };
+            } else if let Margin::Indent(_) = margin {
+                // Its text is not in the others' columns.
+                skip += indent(line.get(skip..end).unwrap_or_default());
+            }
+            let skip = skip.min(end);
+            out.push((at + skip, &line[skip..end]));
+        }
     }
-    while lines.first().is_some_and(|l| l.trim().is_empty()) {
-        lines.remove(0);
+    out
+}
+
+/// A comment without its markers (see [`contents`]), dedented.
+pub(crate) fn strip(raw: &str) -> String {
+    let lines = contents(raw);
+    let mut lines: &[(usize, &str)] = &lines;
+    while let [(_, first), rest @ ..] = lines
+        && first.trim().is_empty()
+    {
+        lines = rest;
     }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
+    while let [rest @ .., (_, last)] = lines
+        && last.trim().is_empty()
+    {
+        lines = rest;
     }
-    let indent = lines
+    let margin = lines
         .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(_, l)| indent(l))
         .min()
         .unwrap_or(0);
     lines
         .iter()
-        .map(|l| l.get(indent..).unwrap_or(l.trim_start()))
+        .map(|(_, l)| l.get(margin..).unwrap_or_default())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -577,13 +656,9 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<String> {
 /// `\file`), without that line.
 pub(crate) fn file_comment(source: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
-    let at = lines.iter().position(|l| {
-        let t = l
-            .trim_start()
-            .trim_start_matches(['/', '*', '!'])
-            .trim_start();
-        t == "@file" || t == "\\file" || t.starts_with("@file ") || t.starts_with("\\file ")
-    })?;
+    let at = lines
+        .iter()
+        .position(|l| is_file_line(l.trim_start().trim_start_matches(['/', '*', '!'])))?;
     // The comment around it.
     let mut start = at;
     while start > 0 && !lines[start].contains("/*") && !lines[start].trim_start().starts_with("//")
@@ -606,14 +681,17 @@ pub(crate) fn file_comment(source: &str) -> Option<String> {
         }
     }
     let block = lines.get(start..=end.min(lines.len().saturating_sub(1)))?;
-    let text: Vec<&str> = block
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| start + i != at)
-        .map(|(_, l)| *l)
-        .collect();
-    let stripped = strip(&text.join("\n"));
-    (!stripped.trim().is_empty()).then_some(stripped)
+    let stripped = strip(&block.join("\n"));
+    let mut lines: Vec<&str> = stripped.lines().collect();
+    lines.remove(lines.iter().position(|l| is_file_line(l))?);
+    let text = lines.join("\n");
+    let text = text.trim_matches('\n');
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Whether `line`, without comment markers, is a `@file` command.
+fn is_file_line(line: &str) -> bool {
+    matches!(line.split_whitespace().next(), Some("@file" | "\\file"))
 }
 
 /// Where each line of `docs`, a doc comment's text after [`strip`],
@@ -624,42 +702,16 @@ pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32
     let Some(region) = source.get(from..to) else {
         return Vec::new();
     };
-    let mut lines = Vec::new();
-    let mut at = from;
-    for line in region.split('\n') {
-        lines.push((at, line.strip_suffix('\r').unwrap_or(line)));
-        at += line.len() + 1;
-    }
+    let mut lines = contents(region).into_iter();
     let mut out = Vec::new();
-    let mut next = 0;
     for want in docs.lines() {
-        let found = lines
-            .iter()
-            .enumerate()
-            .skip(next)
-            .find_map(|(k, &(at, line))| {
-                if strip(line).trim() != want.trim() {
-                    return None;
-                }
-                // The content ends the line, before any `*/`: its text is the
-                // last match there (an earlier one may be the marker's `*`).
-                let end = line.trim_end();
-                let end = end.strip_suffix("*/").unwrap_or(end).trim_end();
-                let column = if want.trim().is_empty() {
-                    line.len()
-                } else {
-                    end.rfind(want.trim())?
-                };
-                Some((k, at + column))
-            });
-        let Some((k, offset)) = found else {
+        let Some((at, line)) = lines.find(|(_, l)| l.trim() == want.trim()) else {
             return Vec::new();
         };
-        let Ok(offset) = u32::try_from(offset) else {
+        let Ok(offset) = u32::try_from(from + at + line.len() - line.trim_start().len()) else {
             return Vec::new();
         };
         out.push(offset);
-        next = k + 1;
     }
     out
 }
@@ -721,6 +773,44 @@ mod tests {
         assert_eq!(&source[19..25], "* fast");
         // A rule of stars: `find` would match the marker's `*` first.
         assert_eq!(&source[29..32], "* *");
+    }
+
+    #[test]
+    fn indentation_is_kept_without_stars() {
+        for (raw, expected) in [
+            // The first line's text is not the others' margin.
+            (
+                "/** Sums:\n        - one\n          - two\n\n        \\code\n        if (a) {\n            b(); // c\n        // d\n        }\n        \\endcode */",
+                "Sums:\n- one\n  - two\n\n\\code\nif (a) {\n    b(); // c\n// d\n}\n\\endcode",
+            ),
+            // Its stars are the text's.
+            (
+                "/*!\n  Sums:\n  * one\n    * two\n  **Bold**\n*/",
+                "Sums:\n* one\n  * two\n**Bold**",
+            ),
+            ("/*!\n  **Bold**\n  * one\n*/", "**Bold**\n* one"),
+            // With stars, a line that lacks one is placed by its column.
+            (
+                "/**\n * Sums:\n   \\code\n     x\n   \\endcode\n */",
+                "Sums:\n\\code\n  x\n\\endcode",
+            ),
+            ("/** One.\n * Two.\n *   - a\n */", "One.\nTwo.\n  - a"),
+            ("/**\r\n  One.\r\n    two\r\n*/", "One.\n  two"),
+        ] {
+            let stripped = strip(raw);
+            assert_eq!(stripped, expected);
+            // Every line is found where it is.
+            let source = format!("int a;\n{raw}\nint b;");
+            let placed = place(&source, 7, 7 + raw.len(), &stripped);
+            assert_eq!(placed.len(), stripped.lines().count(), "{raw}");
+            for (line, at) in stripped.lines().zip(placed) {
+                assert!(source[at as usize..].starts_with(line.trim_start()));
+            }
+        }
+        assert_eq!(
+            file_comment("/** @file\n   Sums:\n     x\n*/\nint y;\n").as_deref(),
+            Some("Sums:\n  x")
+        );
     }
 
     #[test]
