@@ -56,7 +56,7 @@ definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented
-  overload's comment only.
+  overload's comment only. A group tag counts in any overload's.
 - Template specializations are left out.
 - A header held by several entries is named by the outermost one, and
   only directories no other directory holds are include directories: a

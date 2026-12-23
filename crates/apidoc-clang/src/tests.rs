@@ -1254,6 +1254,21 @@ fn overload_docs_keep_their_nodes() {
 }
 
 #[test]
+fn overloads_keep_each_doc_comment_for_its_tags() {
+    let dir = Headers::new(
+        "overload-tags",
+        &[(
+            "o.hpp",
+            "/** Int. */\nvoid f(int a);\n/**\n * Double.\n * \\ingroup g\n */\nvoid f(double a);\nvoid f(char a);\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["o.hpp"]}));
+    let f = find(&found.items, "f");
+    assert_eq!(f.docs.as_deref(), Some("Int."));
+    assert_eq!(f.overload_docs, ["Double.\n\\ingroup g"]);
+}
+
+#[test]
 fn entries_accept_the_syntax_keys() {
     let dir = Headers::new("syntax-keys", &[("inc/a.h", &declaring("a"))]);
     let found = dir.extract(json!({"paths": [
