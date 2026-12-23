@@ -54,8 +54,6 @@ definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
 - Problems lsdocs finds in doc comments point into the header, except
   in a file's `@file` comment and in a comment inherited from a method
   overridden in another file: those are reported without a place.
-- In a block comment whose lines have no leading `*`, indentation is lost
-  (in `\code` blocks and nested lists too).
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented

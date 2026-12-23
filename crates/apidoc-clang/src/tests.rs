@@ -1144,6 +1144,7 @@ fn references_in_code_stay_text() {
         "@code{.c}\n#include <a>\n@endcode",
         "\\verbatim\n#include \\ref z\n\\endverbatim",
         "\\code #include <a> \\endcode",
+        "-# \\code\n   #include <a>\n   \\endcode",
         "\\return \\code\n#include <a>\n\\endcode",
     ] {
         let docs = format!("{code}\n\nThen #sub.");
