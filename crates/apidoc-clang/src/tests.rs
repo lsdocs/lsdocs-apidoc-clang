@@ -207,7 +207,7 @@ fn extracts_c() {
         new.docs.as_deref(),
         Some(
             format!(
-                "Makes a vector.\n\n\\param len How many numbers; at most {}.\n\\return A vector of {} zeros, or `NULL` when out of memory.\n\\sa vec_free",
+                "Makes a vector.\n\n\\param len How many numbers; at most {}.\n\\return A vector of {} zeros, or `NULL` when out of memory.\n\\sa vec_free\n\\ingroup functions",
                 placeholder(0),
                 placeholder(1)
             )
