@@ -506,7 +506,7 @@ fn declares_the_c_and_cpp_vocabularies() {
     ]
     .iter()
     .flat_map(|(domain, common, more)| {
-        let mut names = vec![format!("{domain}:header")];
+        let mut names = vec![format!("{domain}:header"), format!("{domain}:auto-group")];
         for construct in common.iter().chain(more.iter()) {
             names.push(format!("{domain}:{construct}"));
             names.push(format!("{domain}:auto-{construct}"));
@@ -1351,4 +1351,58 @@ async fn doxygen_constructs_reach_a_written_page() {
     let text = plain_text(&guide.children);
     assert!(text.contains("Done."), "{text}");
     assert!(!text.contains('\u{E000}'), "{text}");
+}
+
+#[tokio::test]
+async fn group_tag_is_read_and_removed() {
+    let dir = Headers::new(
+        "group-tag",
+        &[
+            (
+                "g.hpp",
+                "/**\n * @file\n * The header.\n * \\ingroup io\n */\n#pragma once\nnamespace g {\n/**\n * Scales it.\n * \\ingroup helpers io\n * \\param x The x.\n */\nint scale(int x);\n/** Another. */\nint other();\n}\n",
+            ),
+            (
+                "g.h",
+                "/** Adds. @group helpers */\nint add(void);\n/** @group helpers */\nint sub(void);\n",
+            ),
+        ],
+    );
+    let page = "```{cpp:auto-group} helpers\n```\n\n```{c:auto-group} helpers\n```\n\n```{cpp:auto-group} rest\n```\n";
+    let out = build(
+        &dir.0,
+        json!({"paths": ["g.hpp", "g.h"], "groups": {"rest": ["g::oth*"]}}),
+        &[("guide.md", page)],
+    )
+    .await;
+    let (guide, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let blocks: Vec<&str> = guide
+        .descendants()
+        .filter_map(|n| match n {
+            Node::CodeBlock(c) => Some(c.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    // `add`'s tag is not alone on its line: text.
+    assert_eq!(blocks, ["int scale(int x)", "int sub(void)", "int other()"]);
+    let text = plain_text(&guide.children);
+    assert!(
+        text.contains("Scales it.") && text.contains("The x."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("group") && !text.contains("helpers"),
+        "{text}"
+    );
+    // Pages place no headers.
+    let warnings: Vec<&str> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings,
+        ["`g.hpp`: a header is not placed by a group (`io`)"]
+    );
 }

@@ -22,6 +22,31 @@ API pages) document.
 The plugin's settings and output are described in the lsdocs
 documentation (https://lsdocs.github.io, "apidoc-clang").
 
+## Groups
+
+A doc comment tags its item with groups, as Doxygen's do:
+
+```cpp
+/**
+ * Converts to pixels.
+ * \ingroup helpers
+ */
+double to_px(double mm);
+```
+
+`cpp:auto-group` places the items of a group on a page. In a namespace's own
+doc comment it places those among its members, so the comment can
+lay them out under its headings; members it places are not listed again.
+The setting `groups` gives items without a tag their groups, by pattern:
+
+```toml
+groups = { helpers = ["geo::to_*"] }
+```
+
+`\ingroup a b` names several groups, `\group name` one whose name may hold
+spaces. `c:auto-group` places a group's C items. Doxygen's group
+definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
+
 ## Known limitations
 
 - Problems lsdocs finds in doc comments point into the header, except
