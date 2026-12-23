@@ -7,9 +7,10 @@ are plugins.
 `crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtin `apidoc-clang`):
 documents C and C++ headers with libclang, one plugin for both
 languages: each header in its language (by its extension, or a setting),
-its items in the `c` or `cpp` domain, Doxygen's own constructs (`\ref`,
-`\code`, `\b`) as doctree nodes. It writes no pages: pages place its items
-with the `auto-*` directives. C++
+its items in the `c` or `cpp` domain, their comments read as Doxygen's:
+references (`\ref`, `\link`, `#name`) here, sections (`\param`) by
+lsdocs-apidoc, and markup (`\code`, `\b`) by parser-myst. It writes no
+pages: pages place its items with the `auto-*` directives. C++
 references the `cpp` domain lacks fall back to `c`, and items in
 `extern "C"` blocks are `c` targets too. libclang (10 or later) is
 loaded at run time; installing it on each platform is described in
@@ -53,6 +54,8 @@ definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
 - Problems lsdocs finds in doc comments point into the header, except
   in a file's `@file` comment and in a comment inherited from a method
   overridden in another file: those are reported without a place.
+- In a block comment whose lines have no leading `*`, indentation is lost
+  (in `\code` blocks and nested lists too).
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item: every signature, but the first documented
@@ -63,8 +66,9 @@ definitions (`\defgroup`, `\addtogroup`, `\{`) are not read.
   nested entry sets its `language`, `doc_format` and `doc_style` and
   nothing else.
 - Doxygen's `\ref name "title"` form is not read: the quoted title stays
-  text. Constructs on one line (`\link ... \endlink`) are read, those
-  across lines are not.
+  text. A `\link ... \endlink` across lines is not read.
+- Doxygen's markup (`\c`, `\code`) is read by parser-myst alone: with
+  another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`
   (or the defaults) maps are documented: files with no extension cannot
   be, and an entry's `language` does not add unmapped ones (list such a

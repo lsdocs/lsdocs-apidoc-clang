@@ -580,11 +580,11 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    /// A stripped comment's text with its Doxygen constructs as nodes,
+    /// A stripped comment's text with its Doxygen references as nodes,
     /// and where its runs are in the source, from the comment at
     /// `range` of the file if it is there.
     fn doc(&self, stripped: &str, range: Option<(usize, usize)>) -> Option<Doc> {
-        let converted = text::convert(stripped, self.lang.domain(), self.lang.code_language());
+        let converted = text::convert(stripped, self.lang.domain());
         if converted.docs.trim().is_empty() {
             return None;
         }

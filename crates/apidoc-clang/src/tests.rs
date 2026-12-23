@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lsdocs_apidoc::{DocNode, Item, ItemKind, RecordedNode, Visibility, placeholder};
+use lsdocs_apidoc::{DocNode, DocStyle, Item, ItemKind, RecordedNode, Visibility, placeholder};
 use lsdocs_apidoc_plugin::{Extracted, Family, Language, Run, family_problems, family_syntax};
-use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
+use lsdocs_plugin_sdk::doctree::{CodeBlock, Document, Node, plain_text};
 use lsdocs_plugin_sdk::protocol::{InitializeParams, ProjectInfo, Syntax};
 use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
@@ -200,25 +200,21 @@ fn extracts_c() {
     );
     assert_eq!(find(items, "VEC_UNIQUE").kind, ItemKind::Constant);
     assert_eq!(sig(Lang::C, items, "vec_new"), "vec_t *vec_new(size_t len)");
-    // Doxygen's markup, as nodes at their tokens; its sections stay for
-    // the parser.
+    // References, as nodes at their tokens; Doxygen's markup and sections
+    // stay for the parser.
     let new = find(items, "vec_new");
     assert_eq!(
         new.docs.as_deref(),
         Some(
             format!(
-                "Makes a vector.\n\n\\param len How many numbers; at most {}.\n\\return A vector of {} zeros, or `NULL` when out of memory.\n\\sa vec_free\n\\ingroup functions",
-                placeholder(0),
-                placeholder(1)
+                "Makes a vector.\n\n\\param len How many numbers; at most {}.\n\\return A vector of \\p len zeros, or `NULL` when out of memory.\n\\sa vec_free\n\\ingroup functions",
+                placeholder(0)
             )
             .as_str()
         )
     );
     assert_eq!(new.docs_nodes[0].node, role("c", "VEC_MAX", None));
-    assert_eq!(
-        new.docs_nodes[1].node,
-        DocNode::InlineCode { text: "len".into() }
-    );
+    assert_eq!(new.docs_nodes.len(), 1);
     assert_eq!(
         sig(Lang::C, items, "vec_visit"),
         "typedef int (*vec_visit)(double value, void *data)"
@@ -1125,85 +1121,58 @@ fn link_keeps_its_title() {
     );
 }
 
-#[test]
-fn code_block_becomes_a_code_block_node() {
-    let comment = "/**\n * Before.\n * \\code\n * int x;\n * \\endcode\n * After.\n */";
-    let (item, _dir) = doc_nodes("code-node", "h.h", comment);
-    // The token stands alone in its paragraph, as the framework needs.
-    assert_eq!(
-        item.docs.as_deref(),
-        Some(format!("Before.\n\n{}\n\nAfter.", placeholder(0)).as_str())
-    );
-    assert_eq!(
-        item.docs_nodes,
-        [RecordedNode {
-            node: DocNode::CodeBlock {
-                language: Some("c".to_owned()),
-                code: "int x;".to_owned()
-            },
-            original: "\\code\nint x;\n\\endcode".to_owned()
-        }]
-    );
-    // The language of the block, or of the header.
-    let comment = "/**\n * \\code{.py}\n * x = 1\n * \\endcode\n */";
-    let (item, _dir) = doc_nodes("code-lang", "h.hpp", comment);
-    assert_eq!(
-        item.docs_nodes[0].node,
-        DocNode::CodeBlock {
-            language: Some("py".to_owned()),
-            code: "x = 1".to_owned()
-        }
-    );
-    assert_eq!(item.docs.as_deref(), Some(placeholder(0).as_str()));
-    let (item, _dir) = doc_nodes("code-cpp", "h.hpp", "/** \\code\n int x;\n\\endcode */");
-    assert!(matches!(
-        &item.docs_nodes[0].node,
-        DocNode::CodeBlock { language: Some(l), .. } if l == "cpp"
-    ));
+/// `docs` as a block comment.
+fn starred(docs: &str) -> String {
+    format!("/**\n * {}\n */", docs.replace('\n', "\n * "))
 }
 
 #[test]
-fn bold_word_becomes_strong() {
-    let (item, _dir) = doc_nodes(
-        "bold-node",
-        "h.h",
-        "/** A \\b foo, an \\e idea and \\c f(). */",
-    );
-    assert_eq!(
-        item.docs.as_deref(),
-        Some(
-            format!(
-                "A {}, an {} and {}.",
-                placeholder(0),
-                placeholder(1),
-                placeholder(2)
-            )
-            .as_str()
-        )
-    );
-    let nodes: Vec<&DocNode> = item.docs_nodes.iter().map(|n| &n.node).collect();
-    assert_eq!(
-        nodes,
-        [
-            &DocNode::Strong { text: "foo".into() },
-            &DocNode::Emphasis {
-                text: "idea".into()
-            },
-            &DocNode::InlineCode { text: "f()".into() },
-        ]
-    );
-    assert_eq!(item.docs_nodes[0].original, "\\b foo");
-}
-
-#[test]
-fn constructs_in_backticks_and_fences_stay_text() {
-    let comment = "/**\n * Write `\\b x` as is.\n * ```\n * \\b y @ref z\n * ```\n */";
-    let (item, _dir) = doc_nodes("literal", "h.h", comment);
+fn markup_is_the_parsers() {
+    let docs = "A \\b foo, an \\e idea, \\em one, \\a two, \\p x and \\c f().\n\\code{.py}\nx = 1\n\\endcode\n\\verbatim\na\n\\endverbatim";
+    let (item, _dir) = doc_nodes("markup", "h.h", &starred(docs));
+    assert_eq!(item.docs.as_deref(), Some(docs));
     assert!(item.docs_nodes.is_empty(), "{:?}", item.docs_nodes);
-    assert_eq!(
-        item.docs.as_deref(),
-        Some("Write `\\b x` as is.\n```\n\\b y @ref z\n```")
-    );
+}
+
+#[test]
+fn references_in_code_stay_text() {
+    for code in [
+        "Write `\\ref x` as is.",
+        "```\n#include <a> @ref z\n```",
+        "- One:\n  ~~~c\n  #include <a>\n  ~~~",
+        "\\code\n#include <a>\n\n#define B\n\\endcode",
+        "@code{.c}\n#include <a>\n@endcode",
+        "\\verbatim\n#include \\ref z\n\\endverbatim",
+        "\\code #include <a> \\endcode",
+        "\\return \\code\n#include <a>\n\\endcode",
+    ] {
+        let docs = format!("{code}\n\nThen #sub.");
+        let (item, _dir) = doc_nodes("literal", "h.h", &starred(&docs));
+        let expected = format!("{code}\n\nThen {}.", placeholder(0));
+        assert_eq!(item.docs.as_deref(), Some(expected.as_str()));
+        assert_eq!(item.docs_nodes[0].node, role("c", "sub", None));
+    }
+}
+
+#[test]
+fn code_blocks_default_to_the_headers_language() {
+    let language = |lang: Lang, written: Option<&str>| {
+        let mut block = CodeBlock {
+            language: written.map(str::to_owned),
+            ..CodeBlock::default()
+        };
+        lang.code_block(&mut block);
+        block.language.unwrap()
+    };
+    assert_eq!(language(Lang::C, None), "c");
+    assert_eq!(language(Lang::Cpp, None), "cpp");
+    assert_eq!(language(Lang::Cpp, Some("text")), "text");
+}
+
+#[test]
+fn comments_are_doxygens() {
+    assert_eq!(Lang::C.doc_style(), DocStyle::Doxygen);
+    assert_eq!(Lang::Cpp.doc_style(), DocStyle::Doxygen);
 }
 
 #[test]
@@ -1222,14 +1191,16 @@ fn docs_map_covers_tokens_and_runs() {
             )
         })
         .collect();
-    let (t0, t1) = (placeholder(0), placeholder(1));
+    let token = placeholder(0);
     assert_eq!(
         mapped,
         [
             ("See ", "See "),
-            (t0.as_str(), "\\ref add"),
+            (token.as_str(), "\\ref add"),
             (" here.", " here."),
-            (t1.as_str(), "\\code\n * int x;\n * \\endcode"),
+            ("\\code", "\\code"),
+            ("int x;", "int x;"),
+            ("\\endcode", "\\endcode"),
         ]
     );
 }
@@ -1240,7 +1211,7 @@ fn overload_docs_keep_their_nodes() {
         "overload-nodes",
         &[(
             "o.hpp",
-            "void f(int a);\n/** Calls \\b g. */\nvoid f(double a);\n",
+            "void f(int a);\n/** Calls \\ref g. */\nvoid f(double a);\n",
         )],
     );
     let found = dir.extract(json!({"paths": ["o.hpp"]}));
@@ -1347,7 +1318,7 @@ async fn doxygen_constructs_reach_a_written_page() {
         "page-nodes",
         &[(
             "n.h",
-            "/** Adds. */\nint add(int a);\n/**\n * Calls \\ref add, in \\b bold.\n * \\code\n * int x = add(1);\n * \\endcode\n * Done.\n */\nint twice(int a);\n",
+            "/** Adds. */\nint add(int a);\n/**\n * Calls \\ref add, in \\b bold.\n * \\code\n * int x = add(1);\n * \\endcode\n * Done.\n *\n * \\param[out] a See \\p #add.\n *\n * \\verbatim\n * raw\n * \\endverbatim\n */\nint twice(int a);\n",
         )],
     );
     let page = "```{c:auto-function} add\n```\n\n```{c:auto-function} twice\n```\n";
@@ -1360,11 +1331,18 @@ async fn doxygen_constructs_reach_a_written_page() {
             .any(|n| matches!(n, Node::Strong(s) if plain_text(&s.children) == "bold"))
     );
     assert!(guide.descendants().any(
-        |n| matches!(n, Node::CodeBlock(c) if c.value == "int x = add(1);" && c.language.as_deref() == Some("c"))
+        |n| matches!(n, Node::CodeBlock(c) if c.value == "int x = add(1);\n" && c.language.as_deref() == Some("c"))
+    ));
+    assert!(guide.descendants().any(
+        |n| matches!(n, Node::CodeBlock(c) if c.value == "raw\n" && c.language.as_deref() == Some("text"))
     ));
     assert!(links(&guide.children).contains(&"add -> #c.add".to_owned()));
     let text = plain_text(&guide.children);
     assert!(text.contains("Done."), "{text}");
+    assert!(
+        text.contains("a (out)") && text.contains("See #add."),
+        "{text}"
+    );
     assert!(!text.contains('\u{E000}'), "{text}");
 }
 

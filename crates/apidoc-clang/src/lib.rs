@@ -72,14 +72,14 @@
 //!   members are private or protected; so are `detail` namespaces and
 //!   comments tagged `@internal`. Overloads are one item with each
 //!   signature.
-//! - **Doc comments** are Doxygen's (`/** */`, `///`, `//!`, `///<`),
-//!   Markdown by default, with `@param` / `\param`, `@return`,
-//!   `@throws`, `@tparam`, `@deprecated` and the like as sections. Its
-//!   own constructs are doctree nodes, not text in some markup: `\code`
-//!   blocks (`CodeBlock`), `\c` and `\p` (`InlineCode`), `\b`
-//!   (`Strong`), `\e`, `\a` and `\em` (`Emphasis`), and `\ref name`,
-//!   `\link name text \endlink` and `#name` references (`Role` nodes
-//!   of the header's domain). A header's `@file` comment documents the
+//! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
+//!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
+//!   `\return`, `\throws` and the like as sections and Doxygen's markup
+//!   (`\c`, `\b`, `\code`, `-#` lists), both also with `@`. The markup is
+//!   read by parser-myst; with another parser it is text. The references
+//!   `\ref name`, `\link name text \endlink` and `#name` are links in the
+//!   header's domain with any parser. A code block without a language is
+//!   in the header's. A header's `@file` comment documents the
 //!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
 //! - **Groups:** `\ingroup a b` (or `\group name`, for a name with spaces)
 //!   on a line of its own puts the item in groups, which `c:auto-group` and
@@ -119,6 +119,7 @@ use lsdocs_apidoc_plugin::{
 };
 use lsdocs_plugin_sdk::Plugin;
 use lsdocs_plugin_sdk::config::Kind;
+use lsdocs_plugin_sdk::doctree::CodeBlock;
 use serde_json::Value;
 
 /// The plugin (`apidoc-clang`), as registered with the host.
@@ -230,7 +231,15 @@ impl Language for Lang {
     }
 
     fn doc_style(&self) -> DocStyle {
-        DocStyle::Tags
+        DocStyle::Doxygen
+    }
+
+    /// A block that names no language is code of the header's: a fence,
+    /// or a `\code`.
+    fn code_block(&self, block: &mut CodeBlock) {
+        block
+            .language
+            .get_or_insert_with(|| self.code_language().to_owned());
     }
 
     /// The family's extraction, this language's headers only.
