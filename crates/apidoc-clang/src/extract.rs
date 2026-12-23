@@ -1125,7 +1125,7 @@ fn typedef_named(entity: &Entity) -> bool {
 
 /// Adds an item to its scope's; overloads (callables of one name) are one
 /// item, with each signature, documented by the first that says
-/// something.
+/// something. The others' comments are kept for their group tags.
 fn push(items: &mut Vec<Item>, mut item: Item) {
     if item.kind.is_callable()
         && let Some(existing) = items
@@ -1142,6 +1142,7 @@ fn push(items: &mut Vec<Item>, mut item: Item) {
         if existing.docs.is_none() {
             take_docs(existing, &mut item);
         }
+        existing.add_overload_docs(item);
         return;
     }
     items.push(item);
