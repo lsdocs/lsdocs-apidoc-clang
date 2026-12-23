@@ -355,3 +355,20 @@ fn marks_beside_code() {
         assert_eq!(is, private, "{path}");
     }
 }
+
+/// The groups of `@{ ... @}` place their items, and `\\copydoc` shows
+/// another's documentation.
+#[tokio::test]
+async fn groups_and_copies_reach_a_page() {
+    let source = "/** \\defgroup io Input\n * @{ */\n/** Reads.\n * \\param n How many. */\nint get(int n);\n\
+                  /** \\copydoc get */\nint again(int n);\n/** @} */\n/** Not in it. */\nint other(int n);\n";
+    let dir = Headers::new("braces-page", &[("a.h", source)]);
+    let page = "```{c:auto-group} io\n```\n";
+    let out = super::build(&dir.0, json!({"paths": ["a.h"]}), &[("a.md", page)]).await;
+    let (doc, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let text = lsdocs_plugin_sdk::doctree::plain_text(&doc.children);
+    assert_eq!(text.matches("Reads.").count(), 2, "{text}");
+    assert_eq!(text.matches("How many.").count(), 2, "{text}");
+    assert!(!text.contains("Not in it."), "{text}");
+}
