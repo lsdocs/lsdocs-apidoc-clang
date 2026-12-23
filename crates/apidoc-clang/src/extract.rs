@@ -601,7 +601,7 @@ impl Walker<'_> {
     /// `entity`'s doc comment.
     fn comment(&self, entity: &Entity) -> Option<Doc> {
         let raw = entity.get_comment()?;
-        self.doc(&text::strip(&raw), self.comment_range(entity, &raw))
+        self.doc(&text::strip_own(&raw), self.comment_range(entity, &raw))
     }
 
     /// Sets `item`'s docs to `entity`'s comment, with where they are (when
@@ -793,7 +793,7 @@ impl Walker<'_> {
             // A declaration: documented if it is all there is (an opaque
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
-            if has_definition || entity.get_comment().is_none() {
+            if has_definition || self.comment(entity).is_none() {
                 return None;
             }
         }
@@ -1017,7 +1017,7 @@ impl Walker<'_> {
             let end = line_start(self.source, line);
             let first = raw.lines().next().unwrap_or_default();
             let range = self.source[..end].rfind(first).map(|from| (from, end));
-            if let Some(doc) = self.doc(&text::strip(&raw), range) {
+            if let Some(doc) = self.doc(&text::strip_own(&raw), range) {
                 doc.set(&mut item);
             }
         }

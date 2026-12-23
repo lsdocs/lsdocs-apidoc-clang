@@ -283,9 +283,13 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
-/// The lines of the comment `raw` without their markers (`/**`, `*/`,
-/// leading `*`, `///`, `//!`, `///<`), and where each starts in it.
-fn contents(raw: &str) -> Vec<(usize, &str)> {
+/// A line of a comment without its markers, and where it starts.
+type Line<'a> = (usize, &'a str);
+
+/// The lines of each comment in `raw` (a block, or a run of `//` lines)
+/// without their markers (`/**`, `*/`, leading `*`, `///`, `//!`, `///<`),
+/// and where each starts in `raw`.
+fn comments(raw: &str) -> Vec<Vec<Line<'_>>> {
     let mut at = 0;
     let lines: Vec<(usize, &str)> = raw
         .split('\n')
@@ -295,7 +299,9 @@ fn contents(raw: &str) -> Vec<(usize, &str)> {
             (start, line.trim_end())
         })
         .collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<Line<'_>>> = Vec::new();
+    // Whether the last comment is of `//` lines, which more may join.
+    let mut run = false;
     let mut next = 0;
     while let Some(&(at, line)) = lines.get(next) {
         next += 1;
@@ -309,9 +315,18 @@ fn contents(raw: &str) -> Vec<(usize, &str)> {
         };
         if !text.starts_with("/*") {
             let skip = marker(&["///<", "//!<", "///", "//!", "//"]).unwrap_or(from);
-            out.push((at + skip, &line[skip..]));
+            let is_run = text.starts_with("//");
+            if !(run && is_run) {
+                out.push(Vec::new());
+            }
+            run = is_run;
+            if let Some(comment) = out.last_mut() {
+                comment.push((at + skip, &line[skip..]));
+            }
             continue;
         }
+        run = false;
+        let mut block = Vec::new();
         // The lines of the block: to the one with the `*/`.
         let first = next - 1;
         if !text[2..].contains("*/") {
@@ -339,16 +354,67 @@ fn contents(raw: &str) -> Vec<(usize, &str)> {
                 skip += indent(line.get(skip..end).unwrap_or_default());
             }
             let skip = skip.min(end);
-            out.push((at + skip, &line[skip..end]));
+            block.push((at + skip, &line[skip..end]));
         }
+        out.push(block);
     }
     out
 }
 
-/// A comment without its markers (see [`contents`]), dedented.
+/// The lines of the comments in `raw` that are the documentation of what
+/// is below them. libclang joins comments with nothing between them, and
+/// one may document something else ([`ELSEWHERE`]).
+fn own_lines(raw: &str) -> Vec<Line<'_>> {
+    comments(raw)
+        .into_iter()
+        .filter_map(|lines| {
+            let mut code = Code::default();
+            let mut own = Vec::new();
+            for (at, line) in lines {
+                if !code.holds(line) {
+                    if command(line.trim_start()).is_some_and(|c| ELSEWHERE.contains(&c)) {
+                        return None;
+                    }
+                    // The braces around a group's members.
+                    if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
+                        continue;
+                    }
+                }
+                own.push((at, line));
+            }
+            Some(own)
+        })
+        .flatten()
+        .collect()
+}
+
+/// The commands whose comment documents what they name: a file, a page, a
+/// group.
+const ELSEWHERE: [&str; 8] = [
+    "file",
+    "dir",
+    "mainpage",
+    "page",
+    "defgroup",
+    "addtogroup",
+    "weakgroup",
+    "name",
+];
+
+/// The comment `raw` without its markers (see [`comments`]), dedented.
 pub(crate) fn strip(raw: &str) -> String {
-    let lines = contents(raw);
-    let mut lines: &[(usize, &str)] = &lines;
+    let lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
+    dedent(&lines)
+}
+
+/// [`strip`], for the comment of a declaration (see [`own_lines`]).
+pub(crate) fn strip_own(raw: &str) -> String {
+    dedent(&own_lines(raw))
+}
+
+/// `lines` joined, without the indentation all share and blank lines
+/// around them.
+fn dedent(mut lines: &[Line<'_>]) -> String {
     while let [(_, first), rest @ ..] = lines
         && first.trim().is_empty()
     {
@@ -714,7 +780,7 @@ fn is_file_line(line: &str) -> bool {
     matches!(line.split_whitespace().next(), Some("@file" | "\\file"))
 }
 
-/// Where each line of `docs`, a doc comment's text after [`strip`],
+/// Where each line of `docs`, a doc comment's text after [`strip_own`],
 /// starts in the comment at `from..to` of `source`. Each line must be, in
 /// order, the stripped content of a comment line there; empty otherwise:
 /// the text isn't the source's.
@@ -722,7 +788,7 @@ pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str) -> Vec<u32
     let Some(region) = source.get(from..to) else {
         return Vec::new();
     };
-    let mut lines = contents(region).into_iter();
+    let mut lines = own_lines(region).into_iter();
     let mut out = Vec::new();
     for want in docs.lines() {
         let Some((at, line)) = lines.find(|(_, l)| l.trim() == want.trim()) else {
