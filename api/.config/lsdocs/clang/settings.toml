@@ -2,9 +2,3 @@ paths = [
     { path = "../examples/clang-sample/include/geo/vec.h", module = "geo/vec" },
     { path = "../examples/clang-sample/include/geo/shapes.hpp", module = "geo/shapes" },
 ]
-
-[c]
-output = "c"
-
-[cpp]
-output = "cpp"
