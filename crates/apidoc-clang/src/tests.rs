@@ -2,6 +2,8 @@
 
 //! These load libclang (10 or later), which must be installed.
 
+mod elsewhere;
+
 use std::path::{Path, PathBuf};
 
 use lsdocs_apidoc::{DocNode, DocStyle, Item, ItemKind, RecordedNode, Visibility, placeholder};

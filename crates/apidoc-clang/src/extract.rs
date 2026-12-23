@@ -5,13 +5,16 @@
 //! module item per header, its namespaces, records, enums, functions, variables,
 //! type aliases and macros, named without the header.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
 use clang::{Accessibility, Entity, EntityKind, Index};
-use lsdocs_apidoc::{DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility};
+use lsdocs_apidoc::{
+    DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
+};
 use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,6 +22,7 @@ use serde_json::Value;
 use lsdocs_apidoc_plugin::{Language, Run};
 
 use crate::Lang;
+use crate::marks::{Marks, Named};
 use crate::text::{self, Stop};
 
 /// libclang allows one `Clang` at a time in a process.
@@ -376,6 +380,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut documented: HashSet<PathBuf> = HashSet::new();
     let mut found_files: HashSet<PathBuf> = HashSet::new();
     let mut seen = HashSet::new();
+    let mut named = Vec::new();
     let total = headers.len();
     for (parsed, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
@@ -446,6 +451,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             source: &source,
             internal: settings.internal,
             seen: &mut seen,
+            marks: Marks::read(&source),
+            taken: RefCell::default(),
         };
         // The header is a module, not part of its members' names.
         let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
@@ -453,7 +460,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         item.construct = Some("header".to_owned());
         item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
         if let Some(doc) =
-            text::file_comment(&source, settings.internal).and_then(|d| walker.doc(&d, None))
+            text::file_comment(&source, settings.internal).and_then(|d| walker.doc(&d, None, None))
         {
             doc.set(&mut item);
         }
@@ -462,6 +469,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             line: Some(1),
         });
         item.members = walker.members(&tu.get_entity(), &[], false);
+        named.extend(walker.named());
         found.items.push(item);
     }
     for (extension, files) in unmapped {
@@ -485,14 +493,102 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             files.join(", ")
         )));
     }
-    merge_namespaces(&mut found.items);
+    merge_namespaces(&mut found.items, settings.internal);
+    for comment in named {
+        if let Some(problem) = comment.place(&mut found.items) {
+            found.diagnostics.push(problem);
+        }
+    }
     Ok(found)
+}
+
+/// A comment that names the item it documents, which is not below it.
+struct NamedDoc {
+    lang: Lang,
+    file: String,
+    named: Named,
+    doc: Doc,
+    private: bool,
+}
+
+impl NamedDoc {
+    /// Gives the item among `headers` its text, or says there is none.
+    fn place(self, headers: &mut [Item]) -> Option<Diagnostic> {
+        let path = {
+            let candidates: Vec<&Item> = headers
+                .iter()
+                .filter(|h| h.domain.as_deref() == Some(self.lang.domain()))
+                .flat_map(|h| h.members.iter().flat_map(Item::walk))
+                .filter(|i| self.named.fits(i) && i.path.ends_with(&self.named.path))
+                .collect();
+            candidates
+                .iter()
+                .find(|i| i.path == self.named.path)
+                .or(match candidates.as_slice() {
+                    [one] => Some(one),
+                    _ => None,
+                })
+                .map(|i| i.path.clone())
+        };
+        let item = path.and_then(|path| {
+            headers
+                .iter_mut()
+                .filter(|h| h.domain.as_deref() == Some(self.lang.domain()))
+                .find_map(|h| find_mut(&mut h.members, &path, &|i| self.named.fits(i)))
+        });
+        let Some(item) = item else {
+            return Some(problem(format!(
+                "{}:{}: `{}`: no `{}` here to document",
+                self.file,
+                self.named.line,
+                self.named.written,
+                self.named.path.join("::")
+            )));
+        };
+        if self.private {
+            item.visibility = Visibility::Private;
+        }
+        let mut doc = self.doc;
+        if item.docs.is_none() {
+            if item.location.as_ref().is_none_or(|l| l.file != self.file) {
+                doc.map = Vec::new();
+            }
+            doc.set(item);
+        } else if let Some(docs) = &mut item.docs {
+            // After its own; what is added has no place in the source.
+            let before = item.docs_nodes.len();
+            for i in (0..doc.nodes.len()).rev() {
+                doc.text = doc.text.replace(&placeholder(i), &placeholder(i + before));
+            }
+            docs.push_str("\n\n");
+            docs.push_str(&doc.text);
+            item.docs_nodes.append(&mut doc.nodes);
+        }
+        None
+    }
+}
+
+/// The first item at `path` in `items`, at any depth, that `fits`.
+fn find_mut<'a>(
+    items: &'a mut [Item],
+    path: &[String],
+    fits: &dyn Fn(&Item) -> bool,
+) -> Option<&'a mut Item> {
+    for item in items {
+        if item.path == path && fits(item) {
+            return Some(item);
+        }
+        if let Some(found) = find_mut(&mut item.members, path, fits) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Moves the namespaces of each header into the same namespace of an
 /// earlier header of its language, if there is one: names carry no
 /// header, so a namespace opened in several headers is one.
-fn merge_namespaces(headers: &mut [Item]) {
+fn merge_namespaces(headers: &mut [Item], internal: bool) {
     for i in 1..headers.len() {
         let (before, rest) = headers.split_at_mut(i);
         let header = &mut rest[0];
@@ -508,7 +604,7 @@ fn merge_namespaces(headers: &mut [Item]) {
                 None
             };
             match home {
-                Some(home) => merge(&mut home.members, member),
+                Some(home) => merge(&mut home.members, member, internal),
                 None => header.members.push(member),
             }
         }
@@ -517,7 +613,7 @@ fn merge_namespaces(headers: &mut [Item]) {
 
 /// Adds an item to its scope's, a namespace into the same namespace
 /// there (opened again), if there is one.
-fn merge(items: &mut Vec<Item>, mut item: Item) {
+fn merge(items: &mut Vec<Item>, mut item: Item, internal: bool) {
     if item.kind == ItemKind::Namespace
         && let Some(existing) = items
             .iter_mut()
@@ -530,11 +626,11 @@ fn merge(items: &mut Vec<Item>, mut item: Item) {
             existing.visibility = Visibility::Private;
         }
         for member in item.members {
-            merge(&mut existing.members, member);
+            merge(&mut existing.members, member, internal);
         }
         return;
     }
-    push(items, item);
+    push(items, item, internal);
 }
 
 /// Collects the files below `dir` (as paths in it), dotfiles aside, and
@@ -588,19 +684,68 @@ struct Walker<'a> {
     /// Entities documented already (by USR), in any header:
     /// redeclarations are not.
     seen: &'a mut HashSet<String>,
+    /// What its comments say of other lines.
+    marks: Marks,
+    /// The comments read as a declaration's: where, and its name.
+    taken: RefCell<Vec<((usize, usize), String)>>,
 }
 
 impl Walker<'_> {
+    /// The comments that name what they document and are not above it.
+    fn named(&self) -> Vec<NamedDoc> {
+        let taken = self.taken.borrow();
+        let mut out = Vec::new();
+        for named in &self.marks.named {
+            let name = named.path.last().map(String::as_str);
+            let (from, to) = named.range;
+            let is_taken = taken
+                .iter()
+                .any(|((a, b), of)| *a <= from && to <= *b && Some(of.as_str()) == name);
+            let raw = self.source.get(from..to);
+            let (false, Some(raw)) = (is_taken, raw) else {
+                continue;
+            };
+            let text = text::strip_own(raw, name, self.internal);
+            let private = text::is_private(raw, name);
+            let doc = self.doc(&text, Some(named.range), name);
+            if doc.is_none() && !private {
+                continue;
+            }
+            out.push(NamedDoc {
+                lang: self.lang,
+                file: self.shown.to_owned(),
+                named: named.clone(),
+                doc: doc.unwrap_or_default(),
+                private,
+            });
+        }
+        out
+    }
+
     /// A stripped comment's text with its Doxygen references as nodes,
     /// and where its runs are in the source, from the comment at
-    /// `range` of the file if it is there.
-    fn doc(&self, stripped: &str, range: Option<(usize, usize)>) -> Option<Doc> {
+    /// `range` of the file if it is there, of the declaration `name`.
+    fn doc(
+        &self,
+        stripped: &str,
+        range: Option<(usize, usize)>,
+        name: Option<&str>,
+    ) -> Option<Doc> {
         let converted = text::convert(stripped, self.lang.domain());
         if converted.docs.trim().is_empty() {
             return None;
         }
         let map = range
-            .map(|(from, to)| text::map(self.source, from, to, stripped, self.internal, &converted))
+            .map(|range| {
+                text::map(
+                    self.source,
+                    range,
+                    name,
+                    stripped,
+                    self.internal,
+                    &converted,
+                )
+            })
             .unwrap_or_default();
         Some(Doc {
             text: converted.docs,
@@ -612,10 +757,18 @@ impl Walker<'_> {
     /// `entity`'s doc comment.
     fn comment(&self, entity: &Entity) -> Option<Doc> {
         let raw = entity.get_comment()?;
-        self.doc(
-            &text::strip_own(&raw, self.internal),
-            self.comment_range(entity, &raw),
-        )
+        let name = entity.get_name();
+        let name = name.as_deref();
+        let range = self.comment_range(entity, &raw);
+        self.took(range, name);
+        self.doc(&text::strip_own(&raw, name, self.internal), range, name)
+    }
+
+    /// Notes that the comment at `range` is that of the declaration `name`.
+    fn took(&self, range: Option<(usize, usize)>, name: Option<&str>) {
+        if let (Some(range), Some(name)) = (range, name) {
+            self.taken.borrow_mut().push((range, name.to_owned()));
+        }
     }
 
     /// Sets `item`'s docs to `entity`'s comment, with where they are (when
@@ -672,7 +825,7 @@ impl Walker<'_> {
                         mark_linkage(&mut items, linkage);
                     }
                     for item in items {
-                        merge(&mut out, item);
+                        merge(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::Namespace => {
@@ -688,12 +841,15 @@ impl Walker<'_> {
                     item.location = self.location(&child);
                     if matches!(name.as_str(), "detail" | "details" | "internal" | "impl")
                         || is_private(&child)
+                        || (item.location.as_ref())
+                            .and_then(|l| l.line)
+                            .is_some_and(|l| self.marks.hides(l))
                     {
                         item.visibility = Visibility::Private;
                     }
                     item.members = members;
                     // A namespace reopened in the header is one item.
-                    merge(&mut out, item);
+                    merge(&mut out, item, self.internal);
                 }
                 EntityKind::ClassDecl
                 | EntityKind::StructDecl
@@ -704,12 +860,12 @@ impl Walker<'_> {
                         // parent's.
                         let inner = self.members(&child, path, true);
                         for item in inner {
-                            push(&mut out, item);
+                            push(&mut out, item, self.internal);
                         }
                         continue;
                     }
                     if let Some(item) = self.record(&child, path, None) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::EnumDecl => {
@@ -717,12 +873,12 @@ impl Walker<'_> {
                         // `enum { A, B };`: its enumerators are constants
                         // of the scope.
                         for item in self.enumerators(&child, path, ItemKind::Constant) {
-                            push(&mut out, item);
+                            push(&mut out, item, self.internal);
                         }
                         continue;
                     }
                     if let Some(item) = self.enumeration(&child, path, None) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::FunctionDecl
@@ -732,24 +888,24 @@ impl Walker<'_> {
                 | EntityKind::Destructor
                 | EntityKind::ConversionFunction => {
                     if let Some(item) = self.function(&child, path, in_record) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::FieldDecl | EntityKind::VarDecl => {
                     if let Some(item) = self.variable(&child, path, in_record) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::TypedefDecl
                 | EntityKind::TypeAliasDecl
                 | EntityKind::TypeAliasTemplateDecl => {
                     if let Some(item) = self.alias(&child, path) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 EntityKind::MacroDefinition => {
                     if let Some(item) = self.macro_item(&child, path) {
-                        push(&mut out, item);
+                        push(&mut out, item, self.internal);
                     }
                 }
                 _ => {}
@@ -783,9 +939,11 @@ impl Walker<'_> {
             Some(Accessibility::Protected) => Visibility::Protected,
             _ => Visibility::Public,
         };
-        if is_private(entity) {
+        let line = item.location.as_ref().and_then(|l| l.line);
+        if is_private(entity) || line.is_some_and(|l| self.marks.hides(l)) {
             item.visibility = Visibility::Private;
         }
+        item.groups = line.map(|l| self.marks.groups(l)).unwrap_or_default();
         item
     }
 
@@ -802,7 +960,9 @@ impl Walker<'_> {
             // A declaration: documented if it is all there is (an opaque
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
-            let says = self.comment(entity).is_some() || is_private(entity);
+            let says = self.comment(entity).is_some()
+                || is_private(entity)
+                || entity.get_name().is_some_and(|n| self.marks.names(&n));
             if has_definition || !says {
                 return None;
             }
@@ -838,6 +998,7 @@ impl Walker<'_> {
             .collect();
         if entity.is_definition() {
             item.members = self.members(entity, &full, true);
+            ungroup(&mut item.members, &item.groups);
         }
         Some(item)
     }
@@ -862,6 +1023,7 @@ impl Walker<'_> {
         // An unscoped enum's enumerators are also names of its scope;
         // documented under the enum.
         item.members = self.enumerators(entity, &full, ItemKind::Variant);
+        ungroup(&mut item.members, &item.groups);
         Some(item)
     }
 
@@ -1028,10 +1190,14 @@ impl Walker<'_> {
                 line_start(self.source, first),
                 line_start(self.source, line),
             );
-            if let Some(doc) = self.doc(&text::strip_own(&raw, self.internal), Some(range)) {
+            let name = entity.get_name();
+            let name = name.as_deref();
+            self.took(Some(range), name);
+            let text = text::strip_own(&raw, name, self.internal);
+            if let Some(doc) = self.doc(&text, Some(range), name) {
                 doc.set(&mut item);
             }
-            if text::is_private(&raw) {
+            if text::is_private(&raw, name) {
                 item.visibility = Visibility::Private;
             }
         }
@@ -1039,14 +1205,23 @@ impl Walker<'_> {
     }
 }
 
+/// Takes `items` out of `groups`, which the item they are in is in.
+fn ungroup(items: &mut [Item], groups: &[String]) {
+    for item in items {
+        item.groups.retain(|g| !groups.contains(g));
+        ungroup(&mut item.members, groups);
+    }
+}
+
 /// Whether `entity`'s comment makes it private.
 fn is_private(entity: &Entity) -> bool {
     entity
         .get_comment()
-        .is_some_and(|raw| text::is_private(&raw))
+        .is_some_and(|raw| text::is_private(&raw, entity.get_name().as_deref()))
 }
 
 /// A doc comment as an item holds it.
+#[derive(Default)]
 struct Doc {
     text: String,
     nodes: Vec<RecordedNode>,
@@ -1146,13 +1321,24 @@ fn typedef_named(entity: &Entity) -> bool {
 
 /// Adds an item to its scope's; overloads (callables of one name) are one
 /// item, with each signature, documented by the first that says
-/// something. The others' comments are kept for their group tags.
-fn push(items: &mut Vec<Item>, mut item: Item) {
+/// something. The others' comments are kept for their group tags. Of public
+/// ones and others, only the public are, unless `internal`.
+fn push(items: &mut Vec<Item>, mut item: Item, internal: bool) {
     if item.kind.is_callable()
         && let Some(existing) = items
             .iter_mut()
             .find(|i| i.kind.is_callable() && i.name() == item.name())
     {
+        let public = |i: &Item| i.visibility == Visibility::Public;
+        if public(existing) != public(&item) {
+            if !internal {
+                if public(&item) {
+                    *existing = item;
+                }
+                return;
+            }
+            existing.visibility = Visibility::Public;
+        }
         if let (Some(sig), Some(new)) = (
             existing.signature.as_mut().and_then(|s| s.text.as_mut()),
             item.signature.as_ref().and_then(|s| s.text.as_ref()),

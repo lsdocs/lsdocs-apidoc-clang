@@ -1,5 +1,6 @@
 //! Declarations as written, and the references in Doxygen comments.
 
+use crate::marks::naming;
 use clang::Entity;
 use clang::token::TokenKind;
 use lsdocs_apidoc::docstring::{closes, fence, leaves_item, list_content};
@@ -284,12 +285,12 @@ fn indent(line: &str) -> usize {
 }
 
 /// A line of a comment without its markers, and where it starts.
-type Line<'a> = (usize, &'a str);
+pub(crate) type Line<'a> = (usize, &'a str);
 
 /// The lines of each comment in `raw` (a block, or a run of `//` lines)
 /// without their markers (`/**`, `*/`, leading `*`, `///`, `//!`, `///<`),
 /// and where each starts in `raw`.
-fn comments(raw: &str) -> Vec<Vec<Line<'_>>> {
+pub(crate) fn comments(raw: &str) -> Vec<Vec<Line<'_>>> {
     let mut at = 0;
     let lines: Vec<(usize, &str)> = raw
         .split('\n')
@@ -370,20 +371,31 @@ struct Own<'a> {
     internal: bool,
     /// Whether `\private` starts a line of them.
     private: bool,
+    /// How many `\cond` are open around the next line.
+    conds: usize,
 }
 
 impl<'a> Own<'a> {
     /// The comments in `raw` that are the documentation of what is below
     /// them. libclang joins comments with nothing between them, and one
-    /// may document something else ([`ELSEWHERE`]).
-    fn read(raw: &'a str) -> Self {
+    /// may document something else: a file, a group ([`ELSEWHERE`]), or an
+    /// item it names (`\fn`) that is not `name`, if that is known.
+    fn read(raw: &'a str, name: Option<&str>) -> Self {
         let mut own = Self::default();
         for lines in comments(raw) {
             let elsewhere = |line: &str| {
                 command(line.trim_start()).is_some_and(|name| ELSEWHERE.contains(&name))
             };
             let mut code = Code::default();
-            if !lines.iter().any(|(_, l)| !code.holds(l) && elsewhere(l)) {
+            let mut names = lines
+                .iter()
+                .filter(|(_, l)| !code.holds(l))
+                .filter_map(|(_, l)| naming(l)?.1.pop())
+                .peekable();
+            let of_other =
+                names.peek().is_some() && name.is_some_and(|name| !names.any(|n| n == name));
+            let mut code = Code::default();
+            if !of_other && !lines.iter().any(|(_, l)| !code.holds(l) && elsewhere(l)) {
                 own.add(lines);
             }
         }
@@ -394,53 +406,100 @@ impl<'a> Own<'a> {
     fn add(&mut self, lines: Vec<Line<'a>>) {
         let mut code = Code::default();
         let mut internal = false;
-        for (mut at, mut line) in lines {
-            // The commands it starts with, which code may follow.
-            while !code.around(line) {
-                let start = indent(line);
-                let Some(name) = command(&line[start..]) else {
-                    break;
-                };
-                match name {
-                    "private" => self.private = true,
-                    "internal" if !internal => {
-                        self.internal = true;
-                        internal = true;
-                    }
-                    "endinternal" if internal => internal = false,
-                    _ => break,
+        for line in lines {
+            self.add_line(line, &mut code, &mut internal);
+        }
+    }
+
+    fn add_line(&mut self, (mut at, mut line): Line<'a>, code: &mut Code, internal: &mut bool) {
+        // The commands it starts with, which code may follow.
+        while !code.around(line) {
+            let start = indent(line);
+            let Some(name) = command(&line[start..]) else {
+                break;
+            };
+            match name {
+                "private" => self.private = true,
+                "internal" if !*internal => {
+                    self.internal = true;
+                    *internal = true;
                 }
-                let end = start + 1 + name.len();
-                (at, line) = (at + end, &line[end..]);
-            }
-            if code.holds(line) {
-                self.lines.push(((at, line), internal));
-                continue;
-            }
-            // The braces around a group's members.
-            if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
-                continue;
-            }
-            // A group tag is about the item, wherever it is.
-            if matches!(command(line.trim_start()), Some("ingroup" | "group")) {
-                self.lines.push(((at, line), false));
-                continue;
-            }
-            let mut split = false;
-            loop {
-                let name = if internal { "endinternal" } else { "internal" };
-                let Some(found) = find_command(line, name) else {
-                    if !(split && line.trim().is_empty()) {
-                        self.lines.push(((at, line), internal));
+                "endinternal" if *internal => *internal = false,
+                // A label may follow; the text does not.
+                "cond" => {
+                    self.conds += 1;
+                    return;
+                }
+                "endcond" => {
+                    if self.conds == 0 {
+                        // It started before these comments.
+                        self.lines.clear();
+                        (self.internal, self.private) = (false, false);
                     }
-                    break;
-                };
-                self.lines.push(((at, line[..found].trim_end()), internal));
-                split = true;
-                internal = !internal;
-                let end = found + 1 + name.len();
-                (at, line) = (at + end, &line[end..]);
+                    self.conds = self.conds.saturating_sub(1);
+                    let end = start + 1 + name.len();
+                    if line[end..].trim().is_empty() {
+                        return;
+                    }
+                }
+                _ => break,
             }
+            let end = start + 1 + name.len();
+            (at, line) = (at + end, &line[end..]);
+        }
+        let around = code.around(line);
+        if code.holds(line) {
+            // Internal text may start or end after the code on its line.
+            if around
+                && !code.open()
+                && let Some(end) = ["endcode", "endverbatim"]
+                    .iter()
+                    .find_map(|c| Some(find_command(line, c)? + 1 + c.len()))
+                && ["internal", "endinternal"]
+                    .iter()
+                    .any(|c| find_command(&line[end..], c).is_some())
+            {
+                self.push((at, &line[..end]), *internal);
+                self.add_line((at + end, &line[end..]), code, internal);
+                return;
+            }
+            self.push((at, line), *internal);
+            return;
+        }
+        // The braces around a group's members.
+        if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
+            return;
+        }
+        // What the comment is of.
+        if naming(line).is_some() {
+            return;
+        }
+        // A group tag is about the item, wherever it is.
+        if matches!(command(line.trim_start()), Some("ingroup" | "group")) {
+            self.push((at, line), false);
+            return;
+        }
+        let mut split = false;
+        loop {
+            let name = if *internal { "endinternal" } else { "internal" };
+            let Some(found) = find_command(line, name) else {
+                if !(split && line.trim().is_empty()) {
+                    self.push((at, line), *internal);
+                }
+                break;
+            };
+            self.push((at, line[..found].trim_end()), *internal);
+            split = true;
+            *internal = !*internal;
+            let end = found + 1 + name.len();
+            (at, line) = (at + end, &line[end..]);
+        }
+    }
+
+    /// Adds a line, unless a `\cond` hides it.
+    fn push(&mut self, line: Line<'a>, internal: bool) {
+        if self.conds == 0 {
+            self.lines.push((line, internal));
         }
     }
 
@@ -454,11 +513,11 @@ impl<'a> Own<'a> {
     }
 }
 
-/// Whether the comment `raw` makes its declaration private: by a line
+/// Whether the comment `raw` makes its declaration `name` private: by a line
 /// starting with `\private`, or with `\internal` if there is no text
 /// before or none after it, which then is about the declaration itself.
-pub(crate) fn is_private(raw: &str) -> bool {
-    let own = Own::read(raw);
+pub(crate) fn is_private(raw: &str, name: Option<&str>) -> bool {
+    let own = Own::read(raw, name);
     let says = |internal: bool| {
         own.lines.iter().any(|((_, line), of)| {
             let text = line.trim_start();
@@ -483,23 +542,9 @@ const ELSEWHERE: [&str; 8] = [
     "name",
 ];
 
-/// The commands that start a line saying nothing of the item: its groups,
-/// and what declaration the comment is of.
-const NO_PROSE: [&str; 13] = [
-    "ingroup",
-    "group",
-    "fn",
-    "var",
-    "def",
-    "typedef",
-    "class",
-    "struct",
-    "union",
-    "enum",
-    "namespace",
-    "concept",
-    "headerfile",
-];
+/// The commands that start a line saying nothing of the item: its groups.
+/// Those naming it ([`naming`]) are left out already.
+const NO_PROSE: [&str; 3] = ["ingroup", "group", "headerfile"];
 
 /// Where the command `name` is in `line`: a word of its own, not in
 /// inline code.
@@ -541,10 +586,10 @@ fn strip(raw: &str) -> String {
     dedent(&lines)
 }
 
-/// The comment `raw` of a declaration (see [`Own`]) without its markers,
-/// dedented, with its internal text if `internal`.
-pub(crate) fn strip_own(raw: &str, internal: bool) -> String {
-    dedent(&Own::read(raw).shown(internal))
+/// The comment `raw` of the declaration `name` (see [`Own`]) without its
+/// markers, dedented, with its internal text if `internal`.
+pub(crate) fn strip_own(raw: &str, name: Option<&str>, internal: bool) -> String {
+    dedent(&Own::read(raw, name).shown(internal))
 }
 
 /// `lines` joined, without the indentation all share and blank lines
@@ -698,7 +743,7 @@ enum CodeEnd {
 
 /// Finds the lines that are code, read in order.
 #[derive(Debug, Default)]
-struct Code {
+pub(crate) struct Code {
     /// The end of the block around the next line, and where the content of
     /// the list item it started begins.
     open: Option<(CodeEnd, usize)>,
@@ -710,9 +755,14 @@ impl Code {
         self.open.is_some_and(|(_, item)| !leaves_item(item, line))
     }
 
+    /// Whether a code block is open.
+    fn open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Whether `line`, the next one, is in a code block, or opens or
     /// closes one.
-    fn holds(&mut self, line: &str) -> bool {
+    pub fn holds(&mut self, line: &str) -> bool {
         if self.open.is_some_and(|(_, item)| leaves_item(item, line)) {
             self.open = None;
         }
@@ -765,7 +815,7 @@ fn code_end(content: &str) -> Option<CodeEnd> {
 }
 
 /// The name of the command `text` starts with (`\name`, `@name`).
-fn command(text: &str) -> Option<&str> {
+pub(crate) fn command(text: &str) -> Option<&str> {
     let rest = text.strip_prefix(['\\', '@'])?;
     let end = rest
         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -1028,15 +1078,21 @@ fn is_file_line(line: &str) -> bool {
     matches!(line.split_whitespace().next(), Some("@file" | "\\file"))
 }
 
-/// Where each line of `docs`, a doc comment's text after [`strip_own`],
+/// Where each line of `docs`, the doc comment of `name` after [`strip_own`],
 /// starts in the comment at `from..to` of `source`. Each line must be, in
 /// order, the stripped content of a comment line there; empty otherwise:
 /// the text isn't the source's.
-pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str, internal: bool) -> Vec<u32> {
+pub(crate) fn place(
+    source: &str,
+    (from, to): (usize, usize),
+    name: Option<&str>,
+    docs: &str,
+    internal: bool,
+) -> Vec<u32> {
     let Some(region) = source.get(from..to) else {
         return Vec::new();
     };
-    let mut lines = Own::read(region).shown(internal).into_iter();
+    let mut lines = Own::read(region, name).shown(internal).into_iter();
     let mut out = Vec::new();
     for want in docs.lines() {
         let Some((at, line)) = lines.find(|(_, l)| l.trim() == want.trim()) else {
@@ -1050,20 +1106,20 @@ pub(crate) fn place(source: &str, from: usize, to: usize, docs: &str, internal: 
     out
 }
 
-/// Where each run of `converted.docs` comes from in the comment at
-/// `from..to` of `source`, whose stripped text is `stripped`: a run taken
+/// Where each run of `converted.docs` comes from in the comment of `name` at
+/// `range` of `source`, whose stripped text is `stripped`: a run taken
 /// as it is maps byte for byte, and a token to the whole construct it
 /// replaced. Empty when the comment's lines cannot be found in `source`
 /// (see [`place`]).
 pub(crate) fn map(
     source: &str,
-    from: usize,
-    to: usize,
+    range: (usize, usize),
+    name: Option<&str>,
     stripped: &str,
     internal: bool,
     converted: &Converted,
 ) -> Vec<DocSpan> {
-    let placed = place(source, from, to, stripped, internal);
+    let placed = place(source, range, name, stripped, internal);
     if placed.is_empty() {
         return Vec::new();
     }
@@ -1103,7 +1159,13 @@ mod tests {
     #[test]
     fn place_skips_the_comment_marker() {
         let source = "/**\n * Options:\n * * fast\n * * *\n */\n";
-        let found = place(source, 0, source.len(), "Options:\n* fast\n* *", false);
+        let found = place(
+            source,
+            (0, source.len()),
+            None,
+            "Options:\n* fast\n* *",
+            false,
+        );
         assert_eq!(found, [7, 19, 29]);
         assert_eq!(&source[19..25], "* fast");
         // A rule of stars: `find` would match the marker's `*` first.
@@ -1142,7 +1204,7 @@ mod tests {
             assert_eq!(stripped, expected);
             // Every line is found where it is.
             let source = format!("int a;\n{raw}\nint b;");
-            let placed = place(&source, 7, 7 + raw.len(), &stripped, false);
+            let placed = place(&source, (7, 7 + raw.len()), None, &stripped, false);
             assert_eq!(placed.len(), stripped.lines().count(), "{raw}");
             for (line, at) in stripped.lines().zip(placed) {
                 assert!(source[at as usize..].starts_with(line.trim_start()));

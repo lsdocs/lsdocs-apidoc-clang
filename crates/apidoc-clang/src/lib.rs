@@ -108,6 +108,7 @@
 //! `groups`, and `primary`, which names `c` or `cpp`).
 
 mod extract;
+mod marks;
 #[cfg(test)]
 mod tests;
 mod text;
