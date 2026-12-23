@@ -264,6 +264,20 @@ impl Margin {
     }
 }
 
+/// `line` without the `*/` that closes a comment, more stars before it
+/// (`**/`) included.
+fn unclosed(line: &str) -> &str {
+    let Some(text) = line.strip_suffix("*/") else {
+        return line;
+    };
+    let rest = text.trim_end_matches('*');
+    if rest.is_empty() || rest.ends_with(char::is_whitespace) {
+        rest.trim_end()
+    } else {
+        text.trim_end()
+    }
+}
+
 /// How many bytes of spaces and tabs `line` starts with.
 fn indent(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
@@ -306,14 +320,10 @@ fn contents(raw: &str) -> Vec<(usize, &str)> {
                 .position(|(_, l)| l.contains("*/"))
                 .map_or(lines.len(), |end| next + end + 1);
         }
-        let open = |line: &'_ str| {
-            line.strip_suffix("*/")
-                .map_or(line.len(), |l| l.trim_end().len())
-        };
-        let margin = Margin::of(lines[first + 1..next].iter().map(|(_, l)| &l[..open(l)]));
+        let margin = Margin::of(lines[first + 1..next].iter().map(|(_, l)| unclosed(l)));
         let mut skip = marker(&["/**<", "/*!<", "/**", "/*!", "/*"]).unwrap_or(from);
         for (i, &(at, line)) in lines[first..next].iter().enumerate() {
-            let end = open(line);
+            let end = unclosed(line).len();
             if i > 0 {
                 let indent = indent(&line[..end]);
                 let text = &line[indent..end.max(indent)];
@@ -444,7 +454,7 @@ impl Code {
             return true;
         }
         // A block may start after a list marker, or after a section tag.
-        let item = list_content(line);
+        let item = item_content(line);
         let mut content = line[item..].trim_start();
         if code_end(content).is_none()
             && command(content).is_some()
@@ -459,6 +469,16 @@ impl Code {
             self.open = Some((end, item));
         }
         true
+    }
+}
+
+/// [`list_content`], for Doxygen's `-#` items too.
+fn item_content(line: &str) -> usize {
+    let at = list_content(line);
+    let rest = line[at..].trim_start();
+    match rest.strip_prefix("-#") {
+        Some(text) if text.starts_with(char::is_whitespace) => line.len() - text.len(),
+        _ => at,
     }
 }
 
@@ -796,6 +816,12 @@ mod tests {
             ),
             ("/** One.\n * Two.\n *   - a\n */", "One.\nTwo.\n  - a"),
             ("/**\r\n  One.\r\n    two\r\n*/", "One.\n  two"),
+            // More stars may close it.
+            ("/**\n    One.\n\n    Two.\n**/", "One.\n\nTwo."),
+            ("/**\n * One.\n **/", "One."),
+            ("/**\n ** One.\n ***/", "** One."),
+            ("/** One. **/", "One."),
+            ("/** One **two***/", "One **two**"),
         ] {
             let stripped = strip(raw);
             assert_eq!(stripped, expected);
