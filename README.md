@@ -24,7 +24,8 @@ documentation (https://lsdocs.github.io, "apidoc-clang").
 
 ## Groups
 
-A doc comment tags its item with groups, as Doxygen's do:
+A line of its own in a doc comment tags the item with groups, as
+Doxygen's do:
 
 ```cpp
 /**
