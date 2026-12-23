@@ -81,6 +81,9 @@
 //!   `\link name text \endlink` and `#name` references (`Role` nodes
 //!   of the header's domain). A header's `@file` comment documents the
 //!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
+//! - **Groups:** `\ingroup a b` (or `\group name`, for a name with spaces)
+//!   on a line of its own puts the item in groups, which `c:auto-group` and
+//!   `cpp:auto-group` place, each those of its domain.
 //! - **The `c` domain:** directives `c:header`, `c:function`,
 //!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
 //!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
@@ -100,7 +103,7 @@
 //! Settings: `paths` (required), `args` (compiler arguments for every
 //! header), `c_args` and `cpp_args` (for one language's), `extensions`,
 //! and those of the framework (`private`, `doc_format`, `doc_style`,
-//! `primary`, which names `c` or `cpp`).
+//! `groups`, and `primary`, which names `c` or `cpp`).
 
 mod extract;
 #[cfg(test)]
