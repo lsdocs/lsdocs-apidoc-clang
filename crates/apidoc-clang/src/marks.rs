@@ -20,6 +20,15 @@ pub(crate) const NAMING: [&str; 10] = [
     "concept",
 ];
 
+/// The name of a declaration as comments write it: libclang names the
+/// constructor of a template `Vec<T>`.
+pub(crate) fn bare(name: &str) -> &str {
+    if name.starts_with("operator") || !name.ends_with('>') {
+        return name;
+    }
+    name.split('<').next().unwrap_or(name)
+}
+
 /// What a header's comments say of its lines.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
@@ -71,15 +80,19 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     let name = command(line)?;
     let name = NAMING.iter().find(|n| **n == name)?;
     let rest = line[1 + name.len()..].trim();
-    let declared = match *name {
+    let path = match *name {
         "fn" | "var" | "def" | "typedef" => declared(rest),
-        _ => rest.split_whitespace().next().unwrap_or_default(),
-    };
-    let declared = declared.split('<').next().filter(|d| !d.is_empty());
-    let path = if rest.contains("operator") {
-        rest_of_operator(rest)
-    } else {
-        declared.unwrap_or_default().to_owned()
+        _ => {
+            let rest = without_arguments(rest);
+            let mut words = rest.split_whitespace();
+            let first = words.next().unwrap_or_default();
+            // `\enum class Color`.
+            let word = match first {
+                "class" | "struct" => words.next().unwrap_or(first),
+                _ => first,
+            };
+            word.to_owned()
+        }
     };
     let path = path
         .split("::")
@@ -89,23 +102,159 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     Some((name, path))
 }
 
-/// The name in the declaration `text`: before its parameters, size or
-/// value.
-fn declared(text: &str) -> &str {
-    let end = text.find(['(', '[', '=', ';']).unwrap_or(text.len());
-    let text = text[..end].trim_end();
-    // Not the space in `Map<int, int> f`, which is before the name anyway.
-    let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
-    word.trim_start_matches(['*', '&'])
+/// What may stand before a macro that takes arguments, or an attribute.
+const SPECIFIERS: [&str; 9] = [
+    "static",
+    "extern",
+    "inline",
+    "virtual",
+    "explicit",
+    "constexpr",
+    "friend",
+    "typedef",
+    "const",
+];
+
+/// The attributes written as calls.
+const ATTRIBUTES: [&str; 3] = ["__attribute__", "__declspec", "alignas"];
+
+/// The qualified name the declaration `text` declares.
+fn declared(text: &str) -> String {
+    if let Some(at) = operator(text) {
+        return operator_name(text, at);
+    }
+    let mut text = without_arguments(text);
+    // `[[nodiscard]]`.
+    while let Some((before, rest)) = text.split_once("[[")
+        && let Some((_, after)) = rest.split_once("]]")
+    {
+        text = format!("{before} {after}");
+    }
+    let mut rest = text.as_str();
+    loop {
+        let Some(open) = rest.find('(').filter(|&at| at < end_of_name(rest)) else {
+            return last_word(&rest[..end_of_name(rest)]).to_owned();
+        };
+        let close = closing(rest, open);
+        let inside = rest[open + 1..close].trim();
+        // `void (*name)(int)`, `int (S::*name)`, `void (*f(int))(char)`.
+        if inside.starts_with(['*', '&', '^']) || inside.contains("::*") {
+            let name = inside.rsplit("::*").next().unwrap_or(inside);
+            return last_word(&name[..end_of_name(name)]).to_owned();
+        }
+        let before = rest[..open].trim_end();
+        let name = last_word(before);
+        let after = rest.get(close + 1..).unwrap_or_default().trim_start();
+        let is_specifier = |word: &str| SPECIFIERS.contains(&word);
+        let is_macro = ATTRIBUTES.contains(&name)
+            || before
+                .strip_suffix(name)
+                .is_some_and(|b| b.split_whitespace().all(is_specifier));
+        let more = after.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '~' | ':'));
+        let trailing = after
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .is_some_and(|word| {
+                matches!(
+                    word,
+                    "const" | "volatile" | "noexcept" | "override" | "final" | "requires" | "throw"
+                ) || ATTRIBUTES.contains(&word) && !ATTRIBUTES.contains(&name)
+            });
+        if is_macro && more && !trailing {
+            rest = after;
+            continue;
+        }
+        return name.to_owned();
+    }
 }
 
-/// The qualified name in the declaration `text` of an operator, as clang
-/// writes it: `V::operator==`.
-fn rest_of_operator(text: &str) -> String {
-    let at = text.find("operator").unwrap_or(0);
-    let from = text[..at]
-        .rfind(|c: char| c.is_whitespace() || c == '*' || c == '&')
-        .map_or(0, |at| at + 1);
+/// Where the name in the declaration `text` ends at the latest: before its
+/// parameters, size, value or width.
+fn end_of_name(text: &str) -> usize {
+    let mut depth = 0i32;
+    let bytes = text.as_bytes();
+    text.char_indices()
+        .find(|&(at, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            let colon =
+                c == ':' && bytes.get(at + 1) != Some(&b':') && (at == 0 || bytes[at - 1] != b':');
+            depth == 0 && (matches!(c, '[' | '=' | ';' | '{') || colon)
+        })
+        .map_or(text.len(), |(at, _)| at)
+}
+
+/// The end of `text` that is a name: what is after spaces, `*` and `&`.
+fn last_word(text: &str) -> &str {
+    let text = text.trim_end();
+    let text = text.split('(').next().unwrap_or(text).trim_end();
+    text.rsplit(|c: char| c.is_whitespace() || matches!(c, '*' | '&' | '^'))
+        .next()
+        .unwrap_or_default()
+}
+
+/// Where the parenthesis at `open` in `text` is closed.
+fn closing(text: &str, open: usize) -> usize {
+    let mut depth = 0i32;
+    text[open..]
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+        .map_or(text.len(), |(at, _)| open + at)
+}
+
+/// `text` without what is in angle brackets.
+fn without_arguments(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut before = ' ';
+    text.chars()
+        .filter(|&c| {
+            let arrow = c == '>' && before == '-';
+            before = c;
+            match c {
+                '<' => depth += 1,
+                '>' if !arrow => {
+                    let inside = depth > 0;
+                    depth = depth.saturating_sub(1);
+                    return !inside;
+                }
+                _ => {}
+            }
+            depth == 0
+        })
+        .collect()
+}
+
+/// Where the declaration `text` declares an operator: the word `operator`
+/// before any parameters.
+fn operator(text: &str) -> Option<usize> {
+    const WORD: &str = "operator";
+    let of_name = |c: char| c.is_alphanumeric() || c == '_';
+    let (at, _) = text.match_indices(WORD).find(|(at, _)| {
+        !text[..*at].ends_with(of_name) && !text[at + WORD.len()..].starts_with(of_name)
+    })?;
+    let opened = text[..at].matches('(').count();
+    (opened == text[..at].matches(')').count()).then_some(at)
+}
+
+/// The qualified name of the operator at `at` in the declaration `text`,
+/// as clang writes it: `V::operator==`, `V::operator bool`.
+fn operator_name(text: &str, at: usize) -> String {
+    let scope = without_arguments(&text[..at]);
+    let scope = if scope.ends_with(char::is_whitespace) {
+        ""
+    } else {
+        last_word(&scope)
+    };
     let symbol = &text[at + "operator".len()..];
     let open = if symbol.trim_start().starts_with("()") {
         symbol.find(')').map_or(symbol.len(), |at| at + 1)
@@ -118,12 +267,50 @@ fn rest_of_operator(text: &str) -> String {
     } else {
         ""
     };
-    format!("{}operator{space}{symbol}", &text[from..at])
+    format!("{scope}operator{space}{symbol}")
+}
+
+/// Whether a formula is open after `line`, if `open` says whether one is
+/// before it: `\f$ ... \f$`, `\f[ ... \f]`.
+fn formula(line: &str, open: bool) -> bool {
+    let mut open = open;
+    for (at, _) in line.match_indices(['\\', '@']) {
+        let mut next = line[at + 1..].chars();
+        if next.next() == Some('f') {
+            match next.next() {
+                Some('[' | '{' | '(') => open = true,
+                Some(']' | '}' | ')') => open = false,
+                Some('$') => open = !open,
+                _ => {}
+            }
+        }
+    }
+    open
+}
+
+/// Whether `text`, a line of a comment, has the brace that opens a group.
+fn opens(text: &str) -> bool {
+    let ends = |brace: &str| {
+        text.strip_suffix(brace)
+            .is_some_and(|t| t.is_empty() || t.ends_with(char::is_whitespace))
+    };
+    let groups = matches!(
+        command(text),
+        Some("defgroup" | "addtogroup" | "weakgroup" | "ingroup" | "name")
+    );
+    text.starts_with("@{") || ends("@{") || text == "\\{" || groups && ends("\\{")
+}
+
+/// Whether `text`, a line of a comment, has the brace that closes a group:
+/// what it closes may follow.
+fn closes(text: &str) -> bool {
+    text.starts_with("@}") || text.starts_with("\\}")
 }
 
 impl Marks {
-    /// Reads the comments of `source`.
-    pub fn read(source: &str) -> Self {
+    /// Reads the comments of `source`, but not those in `inactive` runs of
+    /// it, which the preprocessor leaves out.
+    pub fn read(source: &str, inactive: &[(usize, usize)]) -> Self {
         let mut marks = Self::default();
         let starts: Vec<usize> = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(at, _)| at + 1))
@@ -133,57 +320,71 @@ impl Marks {
         };
         let mut conds: Vec<u32> = Vec::new();
         let mut open: Vec<(u32, Vec<String>)> = Vec::new();
-        for (from, to) in doc_comments(source) {
+        for comment in comments(source) {
+            let (from, to) = (comment.from, comment.to);
+            if inactive.iter().any(|&(a, b)| a <= from && from < b) {
+                continue;
+            }
+            // Code before it on its first line is not after its marks.
+            let first = line_of(from);
+            let line_start = starts.get(first as usize - 1).copied().unwrap_or(0);
+            let after_code = !source[line_start..from].trim().is_empty();
+            let starting = |line: u32| line + u32::from(line == first && after_code);
+            let ending = |line: u32| line - u32::from(!(line == first && after_code));
             let mut code = Code::default();
-            let mut groups: Vec<String> = Vec::new();
+            let mut in_formula = false;
+            // A group's `\ingroup` is the group's own.
+            let mut defined: Vec<String> = Vec::new();
+            let mut within: Vec<String> = Vec::new();
             for (at, text) in text::comments(&source[from..to]).into_iter().flatten() {
                 if code.holds(text) {
                     continue;
                 }
                 let text = text.trim();
                 let line = line_of(from + at);
-                let name = command(text);
-                let words = || text.split_whitespace().skip(1).map(str::to_owned);
-                match name {
-                    Some("cond") => conds.push(line),
-                    Some("endcond") => {
-                        if let Some(start) = conds.pop() {
-                            marks.hidden.push((start, line));
+                let was_formula = in_formula;
+                in_formula = formula(text, was_formula);
+                if !was_formula && closes(text) {
+                    if let Some((start, groups)) = open.pop() {
+                        marks.groups.push(((start, ending(line)), groups));
+                    }
+                    continue;
+                }
+                if comment.doc {
+                    let words = || text.split_whitespace().skip(1).map(str::to_owned);
+                    match command(text) {
+                        Some("cond") => conds.push(starting(line)),
+                        Some("endcond") => {
+                            if let Some(start) = conds.pop() {
+                                marks.hidden.push((start, ending(line)));
+                            }
                         }
+                        Some("defgroup" | "addtogroup" | "weakgroup") => {
+                            defined.extend(words().take(1));
+                        }
+                        Some("ingroup") => {
+                            within.extend(words().filter(|w| w != "@{" && w != "\\{"));
+                        }
+                        _ => {}
                     }
-                    Some("defgroup" | "addtogroup" | "weakgroup") => {
-                        groups.extend(words().take(1));
+                    if conds.is_empty()
+                        && let Some((command, path)) = naming(text)
+                        && !path.is_empty()
+                    {
+                        marks.named.push(Named {
+                            written: text.to_owned(),
+                            command,
+                            path,
+                            range: (from, to),
+                            line,
+                        });
                     }
-                    Some("ingroup") => {
-                        groups.extend(words().filter(|w| w != "@{" && w != "\\{"));
-                    }
-                    _ => {}
                 }
-                let brace = |of: &[&str]| {
-                    of.contains(&text)
-                        || of.iter().any(|b| {
-                            text.strip_suffix(b)
-                                .is_some_and(|t| t.ends_with(char::is_whitespace))
-                        })
-                };
-                if brace(&["@{", "\\{"]) {
-                    open.push((line, std::mem::take(&mut groups)));
-                } else if brace(&["@}", "\\}"])
-                    && let Some((start, groups)) = open.pop()
-                {
-                    marks.groups.push(((start, line), groups));
-                }
-                if conds.is_empty()
-                    && let Some((command, path)) = naming(text)
-                    && !path.is_empty()
-                {
-                    marks.named.push(Named {
-                        written: text.to_owned(),
-                        command,
-                        path,
-                        range: (from, to),
-                        line,
-                    });
+                if !was_formula && !in_formula && opens(text) {
+                    let within = std::mem::take(&mut within);
+                    let defined = std::mem::take(&mut defined);
+                    let groups = if defined.is_empty() { within } else { defined };
+                    open.push((starting(line), groups));
                 }
             }
         }
@@ -205,19 +406,14 @@ impl Marks {
         self.hidden.iter().any(|&(a, b)| a <= line && line <= b)
     }
 
-    /// The groups `line` is in, each once.
+    /// The groups `line` is in: those of the innermost braces around it.
     pub fn groups(&self, line: u32) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for ((a, b), groups) in &self.groups {
-            if *a <= line && line <= *b {
-                for group in groups {
-                    if !out.contains(group) {
-                        out.push(group.clone());
-                    }
-                }
-            }
-        }
-        out
+        self.groups
+            .iter()
+            .rev()
+            .find(|((a, b), groups)| *a <= line && line <= *b && !groups.is_empty())
+            .map(|(_, groups)| groups.clone())
+            .unwrap_or_default()
     }
 
     /// Whether a comment names something `name`.
@@ -228,32 +424,60 @@ impl Marks {
     }
 }
 
-/// Where each doc comment of `source` is: a block, or a run of `///` or
-/// `//!` lines with nothing between them.
-fn doc_comments(source: &str) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
+/// A comment that may say something of other lines.
+struct Comment {
+    from: usize,
+    to: usize,
+    /// Whether it is a doc comment; else it is one of a group's braces
+    /// (`/*@}*/`).
+    doc: bool,
+}
+
+/// The doc comments of `source`, a run of `///` or `//!` lines with nothing
+/// between them as one, and the comments that are braces of groups.
+fn comments(source: &str) -> Vec<Comment> {
+    let mut out: Vec<Comment> = Vec::new();
     // Whether the last one is a run of lines.
     let mut run = false;
     let mut at = 0;
+    let is_brace = |text: &str| {
+        let text = text.trim_start();
+        ["@{", "@}", "\\{", "\\}"]
+            .iter()
+            .any(|b| text.starts_with(b))
+    };
     while let Some(c) = source[at..].chars().next() {
         let rest = &source[at..];
-        if rest.starts_with("//") {
+        if let Some(text) = rest.strip_prefix("//") {
             let len = rest.find('\n').unwrap_or(rest.len());
-            if rest.starts_with("///") || rest.starts_with("//!") {
+            let to = at + len;
+            if text.starts_with(['/', '!']) {
                 match out.last_mut() {
-                    Some((_, end)) if run && source[*end..at].trim().is_empty() => *end = at + len,
-                    _ => out.push((at, at + len)),
+                    Some(last) if run && source[last.to..at].trim().is_empty() => last.to = to,
+                    _ => out.push(Comment {
+                        from: at,
+                        to,
+                        doc: true,
+                    }),
                 }
                 run = true;
-            }
-            at += len;
-        } else if let Some(block) = rest.strip_prefix("/*") {
-            let len = block.find("*/").map_or(rest.len(), |end| end + 4);
-            if rest.starts_with("/**") || rest.starts_with("/*!") {
-                out.push((at, at + len));
+            } else if is_brace(text) {
+                out.push(Comment {
+                    from: at,
+                    to,
+                    doc: false,
+                });
                 run = false;
             }
-            at += len;
+            at = to;
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            let to = at + block.find("*/").map_or(rest.len(), |end| end + 4);
+            let doc = block.starts_with(['*', '!']);
+            if doc || is_brace(block) {
+                out.push(Comment { from: at, to, doc });
+                run = false;
+            }
+            at = to;
         } else if let Some(raw) = rest.strip_prefix("R\"")
             && let Some((delimiter, _)) = raw.split_once('(')
             && delimiter.len() <= 16

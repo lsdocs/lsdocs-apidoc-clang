@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
-use clang::{Accessibility, Entity, EntityKind, Index};
+use clang::{Accessibility, Entity, EntityKind, Index, Unsaved};
 use lsdocs_apidoc::{
     DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
 };
@@ -22,7 +22,7 @@ use serde_json::Value;
 use lsdocs_apidoc_plugin::{Language, Run};
 
 use crate::Lang;
-use crate::marks::{Marks, Named};
+use crate::marks::{Marks, Named, bare};
 use crate::text::{self, Stop};
 
 /// libclang allows one `Clang` at a time in a process.
@@ -381,6 +381,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut found_files: HashSet<PathBuf> = HashSet::new();
     let mut seen = HashSet::new();
     let mut named = Vec::new();
+    let mut openings = BTreeMap::new();
     let total = headers.len();
     for (parsed, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
@@ -411,8 +412,16 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         };
         found.files.push(header.shown.clone());
         found_files.insert(header.full.clone());
-        let tu = match index
-            .parser(&header.full)
+        // libclang's binding cannot say that no lines are inactive, so there
+        // are some.
+        let conditional = source.contains("#if") || source.contains("# ");
+        let unsaved =
+            conditional.then(|| Unsaved::new(&header.full, format!("{source}\n#if 0\n#endif\n")));
+        let mut parser = index.parser(&header.full);
+        if let Some(unsaved) = &unsaved {
+            parser.unsaved(std::slice::from_ref(unsaved));
+        }
+        let tu = match parser
             .arguments(&settings.arguments(lang, &include_dirs))
             .detailed_preprocessing_record(true)
             .skip_function_bodies(true)
@@ -445,14 +454,30 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                     .push(problem(format!("{file}:{line}: {}", d.get_text())));
             }
         }
+        let inactive: Vec<(usize, usize)> = conditional
+            .then(|| tu.get_file(&header.full))
+            .flatten()
+            .map(|file| file.get_skipped_ranges())
+            .unwrap_or_default()
+            .iter()
+            .map(|range| {
+                let start = range.get_start().get_file_location().offset;
+                (
+                    start as usize,
+                    range.get_end().get_file_location().offset as usize,
+                )
+            })
+            .collect();
         let mut walker = Walker {
             lang,
             shown: &header.shown,
             source: &source,
             internal: settings.internal,
             seen: &mut seen,
-            marks: Marks::read(&source),
+            marks: Marks::read(&source, &inactive),
             taken: RefCell::default(),
+            openings: &mut openings,
+            scopes: Vec::new(),
         };
         // The header is a module, not part of its members' names.
         let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
@@ -494,8 +519,13 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         )));
     }
     merge_namespaces(&mut found.items, settings.internal);
+    for header in &mut found.items {
+        let domain = header.domain.clone().unwrap_or_default();
+        hide_namespaces(&mut header.members, &domain, &openings);
+    }
+    let places = Spots::of(&found.items);
     for comment in named {
-        if let Some(problem) = comment.place(&mut found.items) {
+        if let Some(problem) = comment.place(&mut found.items, &places) {
             found.diagnostics.push(problem);
         }
     }
@@ -507,44 +537,156 @@ struct NamedDoc {
     lang: Lang,
     file: String,
     named: Named,
+    /// The namespace or record the comment is in.
+    scope: Vec<String>,
     doc: Doc,
     private: bool,
 }
 
+/// An item, by the way to it: its header and the members on the way.
+struct Spot {
+    way: Vec<usize>,
+    /// Its path as comments write it (see [`bare`]).
+    path: Vec<String>,
+}
+
+/// The items of each language by their own names, as comments write them.
+struct Spots(BTreeMap<(String, String), Vec<Spot>>);
+
+impl Spots {
+    fn of(headers: &[Item]) -> Self {
+        let mut places = Self(BTreeMap::new());
+        for (i, header) in headers.iter().enumerate() {
+            let domain = header.domain.as_deref().unwrap_or_default();
+            places.add(&header.members, domain, &mut vec![i], &mut Vec::new());
+        }
+        places
+    }
+
+    fn add(&mut self, items: &[Item], domain: &str, way: &mut Vec<usize>, path: &mut Vec<String>) {
+        for (i, item) in items.iter().enumerate() {
+            way.push(i);
+            path.push(bare(item.name()).to_owned());
+            self.0
+                .entry((domain.to_owned(), bare(item.name()).to_owned()))
+                .or_default()
+                .push(Spot {
+                    way: way.clone(),
+                    path: path.clone(),
+                });
+            self.add(&item.members, domain, way, path);
+            way.pop();
+            path.pop();
+        }
+    }
+}
+
+/// The item at `way` among `headers`.
+fn item_at<'a>(headers: &'a [Item], way: &[usize]) -> Option<&'a Item> {
+    let (last, before) = way.split_last()?;
+    let items = before
+        .iter()
+        .try_fold(headers, |items, &i| Some(items.get(i)?.members.as_slice()))?;
+    items.get(*last)
+}
+
+/// [`item_at`], to change it.
+fn item_at_mut<'a>(headers: &'a mut [Item], way: &[usize]) -> Option<&'a mut Item> {
+    let (last, before) = way.split_last()?;
+    let items = before.iter().try_fold(headers, |items, &i| {
+        Some(items.get_mut(i)?.members.as_mut_slice())
+    })?;
+    items.get_mut(*last)
+}
+
+/// Whether `item` stands for several overloads: each starts a line of its
+/// signature, and the lines one is wrapped to are indented.
+fn is_overloaded(item: &Item) -> bool {
+    item.kind.is_callable()
+        && (item.signature.as_ref())
+            .and_then(|s| s.text.as_deref())
+            .is_some_and(|text| {
+                let starts = |l: &&str| !l.starts_with([' ', '\t', ')']);
+                text.lines().filter(starts).count() > 1
+            })
+}
+
+/// Makes the namespaces private whose `openings` are all in hidden lines.
+fn hide_namespaces(items: &mut [Item], domain: &str, openings: &Openings) {
+    for item in items.iter_mut().filter(|i| i.kind == ItemKind::Namespace) {
+        let opening = (domain.to_owned(), item.path.clone());
+        if openings.get(&opening) == Some(&false) {
+            item.visibility = Visibility::Private;
+        }
+        hide_namespaces(&mut item.members, domain, openings);
+    }
+}
+
+/// The namespaces of each language, and whether any opening of each is
+/// shown.
+type Openings = BTreeMap<(String, Vec<String>), bool>;
+
 impl NamedDoc {
+    /// Where the item it names is: seen from its scope and each around it,
+    /// or else the only one whose name ends so. The one in its own file, of
+    /// several declarations.
+    fn find<'p>(&self, headers: &[Item], places: &'p Spots) -> Result<&'p Spot, String> {
+        let path = &self.named.path;
+        let name = path.join("::");
+        let missing = || format!("no `{name}` here to document");
+        let last = path.last().cloned().unwrap_or_default();
+        let candidates: Vec<(&Spot, &Item)> = places
+            .0
+            .get(&(self.lang.domain().to_owned(), last))
+            .into_iter()
+            .flatten()
+            .filter_map(|place| Some((place, item_at(headers, &place.way)?)))
+            .filter(|(_, item)| self.named.fits(item))
+            .collect();
+        let of_file = |found: &[&(&'p Spot, &Item)]| {
+            let here = |item: &Item| item.location.as_ref().is_some_and(|l| l.file == self.file);
+            found
+                .iter()
+                .find(|(_, item)| here(item))
+                .or(found.first())
+                .map(|(place, _)| *place)
+        };
+        for depth in (0..=self.scope.len()).rev() {
+            let full = [&self.scope[..depth], path].concat();
+            let found: Vec<_> = candidates.iter().filter(|(p, _)| p.path == full).collect();
+            if let Some(place) = of_file(&found) {
+                return Ok(place);
+            }
+        }
+        let found: Vec<_> = candidates
+            .iter()
+            .filter(|(p, _)| p.path.ends_with(path))
+            .collect();
+        if found
+            .windows(2)
+            .any(|pair| pair[0].0.path != pair[1].0.path)
+        {
+            return Err(format!("several items are named `{name}`"));
+        }
+        of_file(&found).ok_or_else(missing)
+    }
+
     /// Gives the item among `headers` its text, or says there is none.
-    fn place(self, headers: &mut [Item]) -> Option<Diagnostic> {
-        let path = {
-            let candidates: Vec<&Item> = headers
-                .iter()
-                .filter(|h| h.domain.as_deref() == Some(self.lang.domain()))
-                .flat_map(|h| h.members.iter().flat_map(Item::walk))
-                .filter(|i| self.named.fits(i) && i.path.ends_with(&self.named.path))
-                .collect();
-            candidates
-                .iter()
-                .find(|i| i.path == self.named.path)
-                .or(match candidates.as_slice() {
-                    [one] => Some(one),
-                    _ => None,
-                })
-                .map(|i| i.path.clone())
+    fn place(self, headers: &mut [Item], places: &Spots) -> Option<Diagnostic> {
+        let way = match self.find(headers, places) {
+            Ok(place) => &place.way,
+            Err(why) => {
+                return Some(problem(format!(
+                    "{}:{}: `{}`: {why}",
+                    self.file, self.named.line, self.named.written
+                )));
+            }
         };
-        let item = path.and_then(|path| {
-            headers
-                .iter_mut()
-                .filter(|h| h.domain.as_deref() == Some(self.lang.domain()))
-                .find_map(|h| find_mut(&mut h.members, &path, &|i| self.named.fits(i)))
-        });
-        let Some(item) = item else {
-            return Some(problem(format!(
-                "{}:{}: `{}`: no `{}` here to document",
-                self.file,
-                self.named.line,
-                self.named.written,
-                self.named.path.join("::")
-            )));
-        };
+        let item = item_at_mut(headers, way)?;
+        if self.private && is_overloaded(item) {
+            // It is of one of them, and says nothing of the others.
+            return None;
+        }
         if self.private {
             item.visibility = Visibility::Private;
         }
@@ -554,7 +696,9 @@ impl NamedDoc {
                 doc.map = Vec::new();
             }
             doc.set(item);
-        } else if let Some(docs) = &mut item.docs {
+        } else if let Some(docs) = &mut item.docs
+            && !docs.ends_with(&doc.text)
+        {
             // After its own; what is added has no place in the source.
             let before = item.docs_nodes.len();
             for i in (0..doc.nodes.len()).rev() {
@@ -566,23 +710,6 @@ impl NamedDoc {
         }
         None
     }
-}
-
-/// The first item at `path` in `items`, at any depth, that `fits`.
-fn find_mut<'a>(
-    items: &'a mut [Item],
-    path: &[String],
-    fits: &dyn Fn(&Item) -> bool,
-) -> Option<&'a mut Item> {
-    for item in items {
-        if item.path == path && fits(item) {
-            return Some(item);
-        }
-        if let Some(found) = find_mut(&mut item.members, path, fits) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 /// Moves the namespaces of each header into the same namespace of an
@@ -688,9 +815,32 @@ struct Walker<'a> {
     marks: Marks,
     /// The comments read as a declaration's: where, and its name.
     taken: RefCell<Vec<((usize, usize), String)>>,
+    openings: &'a mut Openings,
+    /// The lines of its namespaces and records, and their paths.
+    scopes: Vec<((u32, u32), Vec<String>)>,
 }
 
 impl Walker<'_> {
+    /// Notes that `entity` is the scope `path`.
+    fn scoped(&mut self, entity: &Entity, path: &[String]) {
+        if let Some(range) = entity.get_range() {
+            let from = range.get_start().get_file_location().line;
+            let to = range.get_end().get_file_location().line;
+            let path = path.iter().map(|p| bare(p).to_owned()).collect();
+            self.scopes.push(((from, to), path));
+        }
+    }
+
+    /// The path of the innermost scope around `line`.
+    fn scope(&self, line: u32) -> Vec<String> {
+        self.scopes
+            .iter()
+            .filter(|((from, to), _)| *from <= line && line <= *to)
+            .max_by_key(|(_, path)| path.len())
+            .map(|(_, path)| path.clone())
+            .unwrap_or_default()
+    }
+
     /// The comments that name what they document and are not above it.
     fn named(&self) -> Vec<NamedDoc> {
         let taken = self.taken.borrow();
@@ -714,6 +864,7 @@ impl Walker<'_> {
             out.push(NamedDoc {
                 lang: self.lang,
                 file: self.shown.to_owned(),
+                scope: self.scope(named.line),
                 named: named.clone(),
                 doc: doc.unwrap_or_default(),
                 private,
@@ -767,7 +918,7 @@ impl Walker<'_> {
     /// Notes that the comment at `range` is that of the declaration `name`.
     fn took(&self, range: Option<(usize, usize)>, name: Option<&str>) {
         if let (Some(range), Some(name)) = (range, name) {
-            self.taken.borrow_mut().push((range, name.to_owned()));
+            self.taken.borrow_mut().push((range, bare(name).to_owned()));
         }
     }
 
@@ -811,7 +962,7 @@ impl Walker<'_> {
     fn members(&mut self, parent: &Entity, path: &[String], in_record: bool) -> Vec<Item> {
         let mut out: Vec<Item> = Vec::new();
         for child in parent.get_children() {
-            if !child.is_in_main_file() {
+            if !in_header(&child) {
                 continue;
             }
             match child.get_kind() {
@@ -834,16 +985,21 @@ impl Walker<'_> {
                     };
                     let mut full = path.to_vec();
                     full.push(name.clone());
+                    self.scoped(&child, &full);
                     let members = self.members(&child, &full, false);
                     let mut item = Item::new(ItemKind::Namespace, full);
                     item.signature = Some(text_signature(format!("namespace {name}")));
-                    self.set_docs(&mut item, &child);
                     item.location = self.location(&child);
+                    // An opening in hidden lines says nothing of the others.
+                    let line = item.location.as_ref().and_then(|l| l.line);
+                    let shown = !line.is_some_and(|l| self.marks.hides(l));
+                    let opening = (self.lang.domain().to_owned(), item.path.clone());
+                    *self.openings.entry(opening).or_default() |= shown;
+                    if shown {
+                        self.set_docs(&mut item, &child);
+                    }
                     if matches!(name.as_str(), "detail" | "details" | "internal" | "impl")
-                        || is_private(&child)
-                        || (item.location.as_ref())
-                            .and_then(|l| l.line)
-                            .is_some_and(|l| self.marks.hides(l))
+                        || shown && is_private(&child)
                     {
                         item.visibility = Visibility::Private;
                     }
@@ -997,6 +1153,7 @@ impl Walker<'_> {
             .filter_map(Entity::get_display_name)
             .collect();
         if entity.is_definition() {
+            self.scoped(entity, &full);
             item.members = self.members(entity, &full, true);
             ungroup(&mut item.members, &item.groups);
         }
@@ -1123,7 +1280,7 @@ impl Walker<'_> {
             .get_typedef_underlying_type()
             .and_then(|t| t.get_declaration());
         if let Some(declared) = declared
-            && declared.is_in_main_file()
+            && in_header(&declared)
             && matches!(
                 declared.get_kind(),
                 EntityKind::StructDecl | EntityKind::UnionDecl | EntityKind::EnumDecl
@@ -1211,6 +1368,15 @@ fn ungroup(items: &mut [Item], groups: &[String]) {
         item.groups.retain(|g| !groups.contains(g));
         ungroup(&mut item.members, groups);
     }
+}
+
+/// Whether `entity` is written in the header itself: its name is, though a
+/// macro may start it (`API int f(void)`), or its start.
+fn in_header(entity: &Entity) -> bool {
+    entity
+        .get_location()
+        .is_some_and(|name| name.is_in_main_file())
+        || entity.is_in_main_file()
 }
 
 /// Whether `entity`'s comment makes it private.

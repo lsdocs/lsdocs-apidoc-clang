@@ -1,7 +1,8 @@
 //! Declarations as written, and the references in Doxygen comments.
 
-use crate::marks::naming;
+use crate::marks::{bare, naming};
 use clang::Entity;
+use clang::source::SourceRange;
 use clang::token::TokenKind;
 use lsdocs_apidoc::docstring::{closes, fence, leaves_item, list_content};
 use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, placeholder};
@@ -32,11 +33,26 @@ struct Piece {
     space: bool,
 }
 
+/// Where `entity` is written. libclang's range starts in the definition of
+/// a macro that starts the declaration (`API int f(void)`).
+fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
+    let range = entity.get_range()?;
+    let start = range.get_start();
+    let used = start.get_expansion_location();
+    if start.get_spelling_location() == used {
+        return Some(range);
+    }
+    let end = range.get_end().get_expansion_location();
+    let from = used.file?.get_offset_location(used.offset);
+    let to = end.file?.get_offset_location(end.offset);
+    Some(SourceRange::new(from, to))
+}
+
 /// An entity's declaration as the source writes it, from its first token
 /// to where `stop` says, whitespace and comments collapsed; a `template
 /// <...>` head on a line of its own.
 pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
-    let tokens = entity.get_range()?.tokenize();
+    let tokens = written(entity)?.tokenize();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut depth = 0usize;
     let mut params_seen = false;
@@ -373,6 +389,8 @@ struct Own<'a> {
     private: bool,
     /// How many `\cond` are open around the next line.
     conds: usize,
+    /// How many parentheses of a `\fn` are open around the next line.
+    declaring: usize,
 }
 
 impl<'a> Own<'a> {
@@ -393,7 +411,7 @@ impl<'a> Own<'a> {
                 .filter_map(|(_, l)| naming(l)?.1.pop())
                 .peekable();
             let of_other =
-                names.peek().is_some() && name.is_some_and(|name| !names.any(|n| n == name));
+                names.peek().is_some() && name.is_some_and(|name| !names.any(|n| n == bare(name)));
             let mut code = Code::default();
             if !of_other && !lines.iter().any(|(_, l)| !code.holds(l) && elsewhere(l)) {
                 own.add(lines);
@@ -406,12 +424,24 @@ impl<'a> Own<'a> {
     fn add(&mut self, lines: Vec<Line<'a>>) {
         let mut code = Code::default();
         let mut internal = false;
+        self.declaring = 0;
         for line in lines {
             self.add_line(line, &mut code, &mut internal);
         }
     }
 
     fn add_line(&mut self, (mut at, mut line): Line<'a>, code: &mut Code, internal: &mut bool) {
+        let still_open = |before: usize, line: &str| {
+            (before + line.matches('(').count()).saturating_sub(line.matches(')').count())
+        };
+        if self.declaring > 0 {
+            // The rest of its parameters; a blank line ends it at the latest.
+            self.declaring = still_open(self.declaring, line);
+            if line.trim().is_empty() {
+                self.declaring = 0;
+            }
+            return;
+        }
         // The commands it starts with, which code may follow.
         while !code.around(line) {
             let start = indent(line);
@@ -467,11 +497,13 @@ impl<'a> Own<'a> {
             return;
         }
         // The braces around a group's members.
-        if matches!(line.trim(), "@{" | "@}" | "\\{" | "\\}") {
+        let text = line.trim();
+        if text.starts_with("@{") || text.starts_with("@}") || matches!(text, "\\{" | "\\}") {
             return;
         }
         // What the comment is of.
         if naming(line).is_some() {
+            self.declaring = still_open(0, line);
             return;
         }
         // A group tag is about the item, wherever it is.

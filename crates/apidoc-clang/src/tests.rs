@@ -1747,3 +1747,27 @@ async fn group_tag_is_read_and_removed() {
         ["`g.hpp`: a header is not placed by a group (`io`)"]
     );
 }
+
+/// A declaration may start with a macro (`API int f(void)`), as those of
+/// many libraries do; one that is all macro is not the header's text.
+#[test]
+fn declarations_that_start_with_a_macro() {
+    let source = "#define API __declspec(dllexport)\n#define EXTERN extern\n#define OF(t) t\n#define MAKE(n) int n(void);\n\
+                  /// One.\nAPI int one(int a);\n/// Two.\nEXTERN int two;\n/// Three.\nOF(int) three(void);\nMAKE(four)\n\
+                  /// Five.\nEXTERN OF(int) five(void);\nstruct S { /** Six. */ OF(int) six; };\n";
+    let dir = Headers::new("macro-first", &[("a.h", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (path, docs, signature) in [
+        ("one", "One.", "API int one(int a)"),
+        ("two", "Two.", "EXTERN int two"),
+        ("three", "Three.", "OF(int) three(void)"),
+        ("five", "Five.", "EXTERN OF(int) five(void)"),
+        ("S::six", "Six.", "OF(int) six"),
+    ] {
+        let item = find(&found.items, path);
+        assert_eq!(item.docs.as_deref(), Some(docs));
+        assert_eq!(sig(Lang::C, &found.items, path), signature);
+    }
+    assert!(!found.items[0].walk().iter().any(|i| i.name() == "four"));
+}

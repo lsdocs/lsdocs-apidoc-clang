@@ -125,7 +125,7 @@ fn braces_put_items_in_a_group() {
         ("B::c", &[]),
         ("ns", &[]),
         ("ns::d", &["io"]),
-        ("e", &["io", "fast"]),
+        ("e", &["fast"]),
         ("f", &["io"]),
         ("g", &[]),
         ("h", &["io", "fast"]),
@@ -169,4 +169,189 @@ fn internal_text_beside_code() {
     let found = dir.extract(json!({"paths": ["."]}));
     assert_eq!(docs(&found.items, "a"), "A.\n\nB.");
     assert_eq!(docs(&found.items, "b"), "A.\n\\code\nx\n\\endcode");
+}
+
+/// Hidden openings of a namespace say nothing of the others.
+#[test]
+fn a_namespace_opened_in_hidden_lines() {
+    let hidden = "/// \\cond X\n/// Not this.\nnamespace lib { void hidden(); }\n\
+                  namespace only { void inside(); }\n/// \\endcond\n";
+    let shown = "/// The lib.\nnamespace lib { void run(); }\n";
+    for files in [
+        vec![("a.hpp", format!("{shown}{hidden}"))],
+        vec![("a.hpp", format!("{hidden}{shown}"))],
+        vec![("a.hpp", hidden.to_owned()), ("b.hpp", shown.to_owned())],
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let dir = Headers::new("hidden-namespace", &files);
+        let found = dir.extract(json!({"paths": ["."]}));
+        for (path, private) in [
+            ("lib", false),
+            ("lib::run", false),
+            ("lib::hidden", true),
+            ("only", true),
+        ] {
+            let is = find(&found.items, path).visibility == Visibility::Private;
+            assert_eq!(is, private, "{path} in {files:?}");
+        }
+        assert_eq!(docs(&found.items, "lib"), "The lib.");
+    }
+}
+
+/// A comment above the item it names is that item's, however it is
+/// declared.
+#[test]
+fn declarations_name_their_item() {
+    for (i, (command, declaration, path)) in [
+        ("typedef void (*cb_t)(int)", "typedef void (*cb_t)(int);", "cb_t"),
+        ("var int (*handler)(void)", "extern int (*handler)(void);", "handler"),
+        ("fn EXPORT(int) api(void)", "#define EXPORT(t) t\nX EXPORT(int) api(void);", "api"),
+        ("fn __attribute__((pure)) int api(void)", "__attribute__((pure)) int api(void);", "api"),
+        ("var unsigned flags : 3", "struct S {\nX unsigned flags : 3; };", "S::flags"),
+        ("fn void apply(operator_t op)", "typedef int operator_t;\nX void apply(operator_t op);", "apply"),
+        ("fn int count_operators(void)", "int count_operators(void);", "count_operators"),
+        ("class operators", "class operators {};", "operators"),
+        ("fn Vec(int n)", "template<class T> class Vec {\nX Vec(int n); };", "Vec::Vec<T>"),
+        ("fn ~Vec()", "template<class T> class Vec {\nX ~Vec(); };", "Vec::~Vec<T>"),
+        ("fn T Vec<T>::at(int i) const", "template<class T> class Vec {\nX T at(int i) const; };", "Vec::at"),
+        ("fn bool operator==(int o) const", "struct V {\nX bool operator==(int o) const; };", "V::operator=="),
+        ("fn V::operator bool() const", "struct V {\nX operator bool() const; };", "V::operator bool"),
+        ("fn auto f(int a) -> int", "auto f(int a) -> int;", "f"),
+        ("fn int f(int a,\n * int b)", "int f(int a, int b);", "f"),
+        ("var std::map<int, int> table", "namespace std { template<class A, class B> struct map; }\nX extern std::map<int, int> table;", "table"),
+        ("var int sizes[3] = {1, 2, 3}", "extern int sizes[3];", "sizes"),
+        ("enum Color", "enum class Color { Red };", "Color"),
+        ("def LOG(...)", "\n#define LOG(...) 1", "LOG"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let comment = format!("/** \\{command}\n * Documented. */\n");
+        // Above it, and away from it.
+        let above = if declaration.contains("\nX ") {
+            declaration.replace("\nX ", &format!("\n{comment}"))
+        } else {
+            format!("{comment}{declaration}")
+        };
+        let apart = format!(
+            "{}\nint last;\n{comment}",
+            declaration.replace("\nX ", "\n").trim_start_matches("X ")
+        );
+        for (how, text) in [("above", above), ("apart", apart)] {
+            let dir = Headers::new(&format!("declared-{i}-{how}"), &[("a.hpp", &text)]);
+            let found = dir.extract(json!({"paths": ["."]}));
+            assert!(found.diagnostics.is_empty(), "{text}: {:?}", found.diagnostics);
+            assert_eq!(docs(&found.items, path), "Documented.", "{text}");
+        }
+    }
+}
+
+#[test]
+fn braces_as_headers_write_them() {
+    let groups = |name: &str, source: &str, path: &str| {
+        let dir = Headers::new(&format!("group-braces-{name}"), &[("a.h", source)]);
+        let found = dir.extract(json!({"paths": ["."]}));
+        let item = find(&found.items, path);
+        (item.groups.clone(), item.docs.clone().unwrap_or_default())
+    };
+    let open = "/** \\ingroup all\n * \\defgroup io Input\n * @{ */\nint a;\n";
+    // A group's `\\ingroup` is the group's own.
+    assert_eq!(groups("nested", open, "a").0, ["io"]);
+    for (i, close) in [
+        "/*@} end of group io */",
+        "/** @} end of group io */",
+        "/*@}*/",
+        "//@}",
+        "/** @} */ /* end of io */",
+        "///@}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let source = format!("{open}{close}\n/** Of b. */\nint b;\n");
+        let (found, docs) = groups(&format!("close-{i}"), &source, "b");
+        assert!(found.is_empty(), "{close}: {found:?}");
+        assert_eq!(docs, "Of b.", "{close}");
+    }
+    let formula = "/** Of b.\n * \\f[ \\{ 1,\n * \\} 2 \\}\n * \\f] and \\f$ \\{x\\} \\f$ */\nint b;\nint c;\n";
+    let source = format!("{open}{formula}");
+    assert_eq!(groups("formula-b", &source, "b").0, ["io"]);
+    assert_eq!(groups("formula-c", &source, "c").0, ["io"]);
+    let source = format!("/*@{{*/\nint a;\n/*@}}*/\n{open}int c;\n");
+    assert_eq!(groups("plain", &source, "c").0, ["io"]);
+}
+
+/// What the preprocessor leaves out says nothing.
+#[test]
+fn inactive_lines_are_not_read() {
+    let source = "#ifdef NEVER\n/** \\fn int win(void)\n * Text. */\nint win(void);\n/** \\cond */\n#endif\nint a;\n";
+    let dir = Headers::new("inactive", &[("a.h", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    assert_eq!(find(&found.items, "a").visibility, Visibility::Public);
+}
+
+#[test]
+fn named_comments_of_overloads_and_redeclarations() {
+    let same = "int f(int);\nint last;\n/** \\fn int f(int)\n * Doc A. */\n";
+    let dir = Headers::new(
+        "named-overloads",
+        &[
+            ("a.hpp", same),
+            ("b.hpp", same),
+            (
+                "c.hpp",
+                "void g(int);\nvoid g(char);\nint z;\n/** \\fn void g(char b)\n * \\private */\n",
+            ),
+        ],
+    );
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    assert_eq!(docs(&found.items, "f"), "Doc A.");
+    assert_eq!(find(&found.items, "g").visibility, Visibility::Public);
+}
+
+/// A name is looked up from where its comment is.
+#[test]
+fn named_items_are_found_in_scope() {
+    let scope = |ns: &str| {
+        format!(
+            "namespace {ns} {{\nextern int v;\nstruct S {{ void run(); }};\nint last;\n\
+             /** \\var v\n * V of {ns}. */\n/** \\fn void S::run()\n * Run of {ns}. */\n}}\n"
+        )
+    };
+    let source = format!(
+        "{}{}int end;\n/** \\var v\n * Which? */\n",
+        scope("a"),
+        scope("b")
+    );
+    let dir = Headers::new("named-scope", &[("a.hpp", &source)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    for ns in ["a", "b"] {
+        assert_eq!(
+            docs(&found.items, &format!("{ns}::v")),
+            format!("V of {ns}.")
+        );
+        assert_eq!(
+            docs(&found.items, &format!("{ns}::S::run")),
+            format!("Run of {ns}.")
+        );
+    }
+    let messages: Vec<&str> = found.diagnostics.iter().map(|d| &*d.message).collect();
+    assert_eq!(
+        messages,
+        ["a.hpp:20: `\\var v`: several items are named `v`"]
+    );
+}
+
+/// A mark after code on its line is about the lines below.
+#[test]
+fn marks_beside_code() {
+    let source = "int a; /// \\cond\nint b;\n/** \\endcond */ int c;\n";
+    let dir = Headers::new("beside", &[("a.h", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    for (path, private) in [("a", false), ("b", true), ("c", false)] {
+        let is = find(&found.items, path).visibility == Visibility::Private;
+        assert_eq!(is, private, "{path}");
+    }
 }
