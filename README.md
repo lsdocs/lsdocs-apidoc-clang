@@ -172,6 +172,7 @@ goes for an item with `\private`, and for the text from `\internal` to
   nothing else.
 - `\ref` finds the sections and anchors of the headers' comments, not
   those of pages. `\image` is shown as text.
+- A header's own `\file` comment is not shown on its generated page.
 - Doxygen's markup (`\c`, `\code`, `\section`) is read by parser-myst alone: with
   another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`
