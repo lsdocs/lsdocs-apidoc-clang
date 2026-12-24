@@ -293,7 +293,14 @@ fn extracts_cpp() {
     let shape: Vec<(String, ItemKind, Visibility)> = find(items, &at("Shape"))
         .members
         .iter()
-        .map(|m| (cpp.signature(m), m.kind.clone(), m.visibility))
+        .map(|m| {
+            let each: Vec<String> = if m.overloads.is_empty() {
+                vec![cpp.signature(m)]
+            } else {
+                m.overloads.iter().map(|o| cpp.signature(o)).collect()
+            };
+            (each.join("\n"), m.kind.clone(), m.visibility)
+        })
         .collect();
     assert_eq!(
         shape,
@@ -1561,38 +1568,108 @@ fn docs_map_covers_tokens_and_runs() {
     );
 }
 
-#[test]
-fn overload_docs_keep_their_nodes() {
-    let dir = Headers::new(
-        "overload-nodes",
-        &[(
-            "o.hpp",
-            "void f(int a);\n/** Calls \\ref g. */\nvoid f(double a);\n",
-        )],
-    );
-    let found = dir.extract(json!({"paths": ["o.hpp"]}));
-    let f = find(&found.items, "f");
-    assert_eq!(
-        f.docs.as_deref(),
-        Some(format!("Calls {}.", placeholder(0)).as_str())
-    );
-    assert_eq!(f.docs_nodes.len(), 1);
-    assert!(!f.docs_map.is_empty());
+/// The signature and comment of each overload of `item`.
+fn overloads(item: &Item) -> Vec<(&str, Option<&str>)> {
+    assert!(item.signature.is_none());
+    item.overloads
+        .iter()
+        .map(|o| {
+            let signature = o.signature.as_ref().and_then(|s| s.text.as_deref());
+            (signature.unwrap(), o.docs.as_deref())
+        })
+        .collect()
 }
 
 #[test]
-fn overloads_keep_each_doc_comment_for_its_tags() {
+fn overloads_have_their_comments() {
     let dir = Headers::new(
-        "overload-tags",
+        "overloads",
         &[(
             "o.hpp",
-            "/** Int. */\nvoid f(int a);\n/**\n * Double.\n * \\ingroup g\n */\nvoid f(double a);\nvoid f(char a);\n",
+            "void f(int a);\n/** Calls \\ref g. */\nvoid f(double a);\n/** \\ingroup g */\nvoid f(char a);\n",
         )],
     );
     let found = dir.extract(json!({"paths": ["o.hpp"]}));
     let f = find(&found.items, "f");
-    assert_eq!(f.docs.as_deref(), Some("Int."));
-    assert_eq!(f.overload_docs, ["Double.\n\\ingroup g"]);
+    assert_eq!(f.docs, None);
+    let calls = format!("Calls {}.", placeholder(0));
+    assert_eq!(
+        overloads(f),
+        [
+            ("void f(int a)", None),
+            ("void f(double a)", Some(calls.as_str())),
+            ("void f(char a)", Some("\\ingroup g")),
+        ]
+    );
+    assert_eq!(f.overloads[1].docs_nodes.len(), 1);
+    assert!(!f.overloads[1].docs_map.is_empty());
+    let lines: Vec<_> = (f.overloads.iter())
+        .map(|o| o.location.as_ref().unwrap().line.unwrap())
+        .collect();
+    assert_eq!(lines, [1, 3, 5]);
+}
+
+#[test]
+fn parameters_have_their_types() {
+    let dir = Headers::new(
+        "parameter-types",
+        &[(
+            "p.hpp",
+            "struct V {};\nvoid f(const V & /* the */ v = V{}, unsigned long, int a[3], void (*done)(int, V v), ...);\n\
+             template <class T> void g(T &&t, Missing m);\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["p.hpp"]}));
+    let types = |path| -> Vec<&str> {
+        let signature = find(&found.items, path).signature.as_ref().unwrap();
+        (signature.params.iter().map(|p| p.ty.as_deref().unwrap())).collect()
+    };
+    assert_eq!(
+        types("f"),
+        [
+            "const V &",
+            "unsigned long",
+            "int [ 3 ]",
+            "void ( * ) ( int , V v )",
+            "..."
+        ]
+    );
+    assert_eq!(types("g"), ["T &&", "Missing"]);
+}
+
+/// Pages: each comment below its signature, and copies of one of them.
+#[tokio::test]
+async fn overloads_are_shown_and_copied_apart() {
+    let source = "struct Vec {};\n/** By steps. */\nvoid move(int steps);\n/** To a place. */\nvoid move(const Vec &to, bool fast = false);\n\
+                  /** \\copydoc move(const Vec &, bool) */\nvoid a();\n/** \\copydoc #move(const Vec &to, bool) */\nvoid b();\n/** \\copydoc move */\nvoid c();\n";
+    let dir = Headers::new("overload-pages", &[("m.hpp", source)]);
+    let page = "```{cpp:auto-function} move\n```\n\n```{cpp:auto-function} a\n```\n\n```{cpp:auto-function} b\n```\n\n```{cpp:auto-function} c\n```\n";
+    let out = build(&dir.0, json!({"paths": ["m.hpp"]}), &[("a.md", page)]).await;
+    let (document, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let shown: Vec<String> = document
+        .descendants()
+        .filter_map(|n| match n {
+            Node::CodeBlock(c) => Some(c.value.clone()),
+            Node::Paragraph(p) => Some(plain_text(&p.children)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "void move(int steps)",
+            "By steps.",
+            "void move(const Vec &to, bool fast = false)",
+            "To a place.",
+            "void a()",
+            "To a place.",
+            "void b()",
+            "To a place.",
+            "void c()",
+            "By steps.",
+        ]
+    );
 }
 
 #[test]

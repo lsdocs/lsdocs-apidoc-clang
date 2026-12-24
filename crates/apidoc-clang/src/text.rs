@@ -1000,6 +1000,11 @@ impl Builder<'_> {
                     return None;
                 }
                 let (name, _) = split_punct(name);
+                // `#move(Vec, bool)`: its parameters are text after it.
+                let name = match name.split_once('(') {
+                    Some((before, inside)) if !inside.contains(')') => before,
+                    _ => name,
+                };
                 Some((start + 1 + name.len(), reference(name, None), 1))
             }
         }

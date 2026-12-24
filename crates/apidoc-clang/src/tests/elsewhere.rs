@@ -143,22 +143,13 @@ fn overloads_are_private_on_their_own() {
                   class C { public:\n/// Makes.\nC(int); private:\n/// Never.\nC(char); };\n";
     let dir = Headers::new("overload-privacy", &[("a.hpp", source)]);
     let found = dir.extract(json!({"paths": ["."]}));
-    for (path, text, signature) in [
-        ("f", "Shown.", "void f(char)"),
-        ("C::C", "Makes.", "C(int)"),
-    ] {
+    let (hidden, public) = (Visibility::Private, Visibility::Public);
+    for (path, first, second) in [("f", hidden, public), ("C::C", public, hidden)] {
         let item = find(&found.items, path);
-        assert_eq!(item.visibility, Visibility::Public);
-        assert_eq!(item.docs.as_deref(), Some(text));
-        let shown = item.signature.as_ref().unwrap().text.as_deref();
-        assert_eq!(shown, Some(signature));
-        assert!(item.overload_docs.is_empty());
+        assert_eq!(item.visibility, public);
+        let seen: Vec<_> = item.overloads.iter().map(|o| o.visibility).collect();
+        assert_eq!(seen, [first, second], "{path}");
     }
-    let found = dir.extract(json!({"paths": ["."], "private": true}));
-    let f = find(&found.items, "f");
-    assert_eq!(f.visibility, Visibility::Public);
-    let shown = f.signature.as_ref().unwrap().text.as_deref();
-    assert_eq!(shown, Some("void f(int)\nvoid f(char)"));
 }
 
 #[test]
@@ -293,6 +284,9 @@ fn inactive_lines_are_not_read() {
 
 #[test]
 fn named_comments_of_overloads_and_redeclarations() {
+    let overloaded = "void far(int);\nvoid far(char c);\nstruct S {\nint at(int i);\nint at(int i) const;\nvoid no();\nvoid no(int);\n};\nint x;\n\
+                      /** \\fn int S::at(int) const\n * Const. */\n/** \\fn int S::at(int index)\n * Not. */\n\
+                      /** \\fn S::no()\n * None. */\n/** \\fn void S::no\n * Any. */\n/** \\fn void S::no(long)\n * Wrong. */\n";
     let same = "int f(int);\nint last;\n/** \\fn int f(int)\n * Doc A. */\n";
     let dir = Headers::new(
         "named-overloads",
@@ -303,12 +297,36 @@ fn named_comments_of_overloads_and_redeclarations() {
                 "c.hpp",
                 "void g(int);\nvoid g(char);\nint z;\n/** \\fn void g(char b)\n * \\private */\n",
             ),
+            ("d.hpp", overloaded),
+            (
+                "e.hpp",
+                "void far(bool);\nint e;\n/** \\fn far(char)\n * Far. */\n",
+            ),
         ],
     );
     let found = dir.extract(json!({"paths": ["."]}));
-    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let problems: Vec<&str> = found
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        problems,
+        ["./d.hpp:18: `\\fn void S::no(long)`: no overload has these parameters"]
+    );
     assert_eq!(docs(&found.items, "f"), "Doc A.");
-    assert_eq!(find(&found.items, "g").visibility, Visibility::Public);
+    let g = find(&found.items, "g");
+    assert_eq!(g.visibility, Visibility::Public);
+    let seen: Vec<_> = g.overloads.iter().map(|o| o.visibility).collect();
+    assert_eq!(seen, [Visibility::Public, Visibility::Private]);
+    let docs_of = |path| -> Vec<Option<&str>> {
+        let item = find(&found.items, path);
+        item.declarations().map(|i| i.docs.as_deref()).collect()
+    };
+    assert_eq!(docs_of("S::at"), [None, Some("Not."), Some("Const.")]);
+    assert_eq!(docs_of("S::no"), [Some("Any."), Some("None."), None]);
+    // Of two headers, the one with that overload.
+    assert_eq!(docs_of("far"), [None, None, Some("Far.")]);
 }
 
 /// A name is looked up from where its comment is.

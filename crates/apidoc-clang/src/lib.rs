@@ -71,8 +71,9 @@
 //!   struct), and macros (include guards aside). Private and protected
 //!   members are private or protected; so are `detail` namespaces and
 //!   items whose comment has `\private`, or is all `\internal`, or that
-//!   are between `\cond` and `\endcond`. Overloads are one item with each
-//!   signature; those that are private are left out of it.
+//!   are between `\cond` and `\endcond`. Overloads are one item with the
+//!   signature and the comment of each; those that are private are left
+//!   out.
 //! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
 //!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
 //!   `\return`, `\throws` and the like as sections and Doxygen's markup
@@ -88,7 +89,8 @@
 //!   `\def`, `\typedef`, `\class`, `\struct`, `\union`, `\enum`,
 //!   `\namespace` or `\concept` documents the item it names, wherever it
 //!   is in the header. `\copydoc name`, `\copybrief name` and
-//!   `\copydetails name` put in another item's documentation.
+//!   `\copydetails name` put in another item's documentation. Both kinds
+//!   name one overload by its parameters (`\copydoc move(Vec, bool)`).
 //! - **Groups:** `\ingroup a b` (or `\group name`, for a name with spaces)
 //!   on a line of its own puts the item in groups, and so does being
 //!   between the `@{` and `@}` of a `\defgroup` or `\addtogroup`.
@@ -117,6 +119,7 @@
 
 mod extract;
 mod marks;
+mod overloads;
 #[cfg(test)]
 mod tests;
 mod text;
