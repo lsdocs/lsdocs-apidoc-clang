@@ -6,12 +6,12 @@
 //! type aliases and macros, named without the header.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
-use clang::{Accessibility, Entity, EntityKind, Index, Unsaved};
+use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
     DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
 };
@@ -393,6 +393,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut seen = HashSet::new();
     let mut named = Vec::new();
     let mut openings = BTreeMap::new();
+    let mut included: BTreeSet<PathBuf> = BTreeSet::new();
     let total = headers.len();
     for (parsed, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
@@ -465,6 +466,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                     .push(problem(format!("{file}:{line}: {}", d.get_text())));
             }
         }
+        let dirs = search_dirs(&settings.arguments(lang, &include_dirs), root);
+        included.extend(includes(&tu, &dirs));
         let inactive: Vec<(usize, usize)> = conditional
             .then(|| tu.get_file(&header.full))
             .flatten()
@@ -529,6 +532,14 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             files.join(", ")
         )));
     }
+    let root = plain(root);
+    let read: BTreeSet<PathBuf> = found_files.iter().map(|f| plain(f)).collect();
+    for file in included.difference(&read) {
+        let file = file.strip_prefix(&root).unwrap_or(file);
+        found
+            .looked_for
+            .push(file.to_string_lossy().replace('\\', "/"));
+    }
     merge_namespaces(&mut found.items, settings.internal);
     for header in &mut found.items {
         let domain = header.domain.clone().unwrap_or_default();
@@ -541,6 +552,67 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         }
     }
     Ok(found)
+}
+
+/// `path` without `.` and `..`, which need not be there.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// The directories `arguments` name for includes, from `root`.
+fn search_dirs(arguments: &[String], root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let dir = ["-iquote", "-isystem", "-I"]
+            .iter()
+            .find_map(|flag| argument.strip_prefix(flag));
+        let dir = match dir {
+            Some("") => arguments.next().map(String::as_str),
+            dir => dir,
+        };
+        out.extend(dir.map(|dir| root.join(dir)));
+    }
+    out
+}
+
+/// The headers `tu` includes, directly or not, but for the system's; for one
+/// that is not there, where it would be, `dirs` being searched.
+fn includes(tu: &TranslationUnit, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let directives = tu.get_entity().get_children().into_iter();
+    for directive in directives.filter(|e| e.get_kind() == EntityKind::InclusionDirective) {
+        if directive.is_in_system_header() {
+            continue;
+        }
+        if let Some(file) = directive.get_file() {
+            if !file.get_offset_location(0).is_in_system_header() {
+                out.push(plain(&file.get_path()));
+            }
+            continue;
+        }
+        let from = directive
+            .get_location()
+            .and_then(|l| l.get_file_location().file)
+            .and_then(|f| f.get_path().parent().map(Path::to_owned));
+        if let Some(name) = directive.get_name() {
+            let dirs = from.iter().chain(dirs);
+            out.extend(dirs.map(|dir| plain(&dir.join(&name))));
+        }
+    }
+    out
 }
 
 /// A comment that names the item it documents, which is not below it.
