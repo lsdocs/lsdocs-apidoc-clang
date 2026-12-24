@@ -182,7 +182,7 @@ impl Family for Clang {
         let found = extract::extract(&settings, root, run)?;
         Ok(Extracted {
             items: found.items,
-            files: found.files,
+            files: [found.files, found.looked_for].concat(),
             diagnostics: found.diagnostics,
         })
     }

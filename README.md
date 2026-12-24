@@ -91,6 +91,30 @@ dialect-preset = "doxygen"
 
 `:no-summary:` and `:with-members:` deviate from it on one directive.
 
+## Generated pages
+
+With the setting `pages`, the plugin makes the pages of the API:
+
+```toml
+paths = ["include"]
+
+[pages]
+root = "api"             # required: the directory of the pages
+split = "class"          # a page per module (default), class or item
+markup = "md"            # of the built-in templates, or "rst"
+templates = "templates"  # a directory of your own Jinja templates
+exclude = ["geo::detail::**"]
+```
+
+C and C++ each have a directory. A header has a page for what is in no
+namespace (`api/c/geo/vec.h/index`), and a namespace has one for what every
+header puts in it (`api/cpp/geo/index`); with `split = "class"` the class
+`geo::Circle` is on `api/cpp/geo/Circle`. A template places items
+with the auto directives: `{{ auto(item) }}`. A page you write at the path
+of a generated one takes its place, and links to an item go to the written
+page that places it. Excluding a header leaves its namespaces: exclude
+them by their names.
+
 ## Documentation from elsewhere
 
 A comment that names an item documents that item, wherever it is in the
