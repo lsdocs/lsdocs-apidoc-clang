@@ -408,3 +408,26 @@ fn named_overloads_by_their_qualifiers() {
     assert_eq!(docs_of("V::b"), [None, Some("Not const.")]);
     assert_eq!(docs_of("V::s"), [Some("Map."), None]);
 }
+
+/// A declaration copied as it is, and other ways to write its types.
+#[test]
+fn named_overloads_as_declared() {
+    let source = "#define SAL __attribute__((unused))\n#define READS(n) __attribute__((unused))\n\
+                  namespace q { struct W {}; }\n\
+                  void s(SAL char *b);\nvoid s(SAL int b);\nvoid r(READS(2) char *b);\nvoid r(int);\n\
+                  void g(q::W w);\nvoid g(int);\nvoid k(char *);\nvoid k(const char *);\nint x;\n\
+                  /** \\fn void s(SAL char *b)\n * S. */\n/** \\fn void s(int)\n * T. */\n\
+                  /** \\fn void r(char *b)\n * R. */\n/** \\fn void r(READS(2) char *b)\n * Again. */\n\
+                  /** \\fn void g(::q::W w)\n * G. */\n/** \\fn void k(char const *a)\n * K. */\n";
+    let dir = Headers::new("named-declared", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let docs_of = |path| -> Vec<Option<&str>> {
+        let item = find(&found.items, path);
+        item.overloads.iter().map(|i| i.docs.as_deref()).collect()
+    };
+    assert_eq!(docs_of("s"), [Some("S."), Some("T.")]);
+    assert_eq!(docs_of("r"), [Some("R.\n\nAgain."), None]);
+    assert_eq!(docs_of("g"), [Some("G."), None]);
+    assert_eq!(docs_of("k"), [None, Some("K.")]);
+}

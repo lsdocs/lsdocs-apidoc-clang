@@ -75,8 +75,11 @@ fn type_of(parameter: &Entity, name: &str) -> String {
     });
     let is_word = |w: &String| w.starts_with(|c: char| c.is_alphabetic() || c == '_');
     let names = |w: &String| is_word(w) && w != "const" && w != "volatile";
-    if from_macro && ty.get(1).is_some_and(is_word) && ty[1..].iter().any(names) {
-        ty.remove(0);
+    if from_macro {
+        let after = 1 + arguments(&ty[1.min(ty.len())..]);
+        if ty.get(after).is_some_and(is_word) && ty[after..].iter().any(names) {
+            ty.drain(..after);
+        }
     }
     if ty.is_empty() {
         return parameter
@@ -84,6 +87,22 @@ fn type_of(parameter: &Entity, name: &str) -> String {
             .map_or_else(String::new, |t| t.get_display_name());
     }
     ty.join(" ")
+}
+
+/// How many words the arguments of a macro are that `words` start with.
+fn arguments(words: &[String]) -> usize {
+    let mut depth = 0usize;
+    for (i, word) in words.iter().enumerate() {
+        match word.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return if i == 0 { 0 } else { i + 1 };
+        }
+    }
+    0
 }
 
 /// The parameters a comment names a function with, and the qualifiers
@@ -152,10 +171,30 @@ impl Written {
     /// [`Written::are_of`], the types as `simplify` leaves them.
     fn fit(&self, item: &Item, simplify: fn(&[String]) -> Vec<String>) -> bool {
         let params = item.signature.as_ref().map_or(&[][..], |s| &s.params);
-        params.len() == self.parameters.len()
-            && params.iter().zip(&self.parameters).all(|(own, given)| {
-                let own = words(own.ty.as_deref().unwrap_or_default());
-                is_type(&simplify(&own), &simplify(given))
+        if params.len() != self.parameters.len() {
+            return false;
+        }
+        let text = item.signature.as_ref().and_then(|s| s.text.as_deref());
+        let shown = text.and_then(|text| Self::read(text, item.name()));
+        params
+            .iter()
+            .zip(&self.parameters)
+            .enumerate()
+            .all(|(i, (own, given))| {
+                let given = simplify(given);
+                let ty = words(own.ty.as_deref().unwrap_or_default());
+                // Or as the declaration has it, macros included.
+                let as_shown = || {
+                    let shown = shown.as_ref().and_then(|s| s.parameters.get(i));
+                    shown.is_some_and(|shown| {
+                        let mut shown = shown.clone();
+                        if let Some(at) = shown.iter().rposition(|w| *w == own.name) {
+                            shown.remove(at);
+                        }
+                        is_type(&simplify(&shown), &given)
+                    })
+                };
+                is_type(&simplify(&ty), &given) || as_shown()
             })
     }
 
@@ -168,7 +207,10 @@ impl Written {
                 .filter(|&i| self.fit(&item.overloads[i], simplify))
                 .collect()
         };
-        let found = fitting(<[String]>::to_vec);
+        let mut found = fitting(<[String]>::to_vec);
+        if found.is_empty() {
+            found = fitting(const_first);
+        }
         if found.is_empty() {
             return <[usize; 1]>::try_from(fitting(unqualified))
                 .ok()
@@ -199,6 +241,18 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
+/// The words of a type with the `const` of what it is or points to first
+/// (`char const *`).
+fn const_first(ty: &[String]) -> Vec<String> {
+    let end = ty.iter().position(|w| w == "*" || w == "&");
+    let (base, rest) = ty.split_at(end.unwrap_or(ty.len()));
+    let (mut out, others): (Vec<String>, Vec<String>) =
+        base.iter().cloned().partition(|w| w == "const");
+    out.extend(others);
+    out.extend_from_slice(rest);
+    out
+}
+
 /// The words of a type without `const` and the scopes of names.
 fn unqualified(ty: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -208,6 +262,10 @@ fn unqualified(ty: &[String]) -> Vec<String> {
             ty.get(i + 1).is_some_and(|w| w == ":") && ty.get(i + 2).is_some_and(|w| w == ":");
         if scope {
             i += 3;
+            continue;
+        }
+        if ty[i] == ":" {
+            i += 1; // `::name`
             continue;
         }
         if ty[i] != "const" {
