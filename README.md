@@ -142,8 +142,8 @@ The comment with `\file` documents the header:
 ```
 
 It is on the header's generated page. On a page of your own,
-`c:auto-header` places the header by the name it is included by, with what
-it declares, or without that if it has `:no-members:`:
+`c:auto-header` places the header with what it declares outside of
+namespaces, or without that if it has `:no-members:`:
 
 ```markdown
 :::{c:auto-header} geo/vec.h
@@ -151,7 +151,9 @@ it declares, or without that if it has `:no-members:`:
 :::
 ```
 
-`c:obj` and `\ref` link to it by that name.
+The name is the one it is included by, or, for an entry of `paths` with a
+`module`, that module's. `c:obj` and `\ref` link to the header by it, unless
+it is also that of a member (`h` of `struct rect`, and `rect.h`).
 
 ## Documentation from elsewhere
 
