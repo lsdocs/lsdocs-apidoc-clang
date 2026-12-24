@@ -1637,6 +1637,85 @@ fn parameters_have_their_types() {
     assert_eq!(types("g"), ["T &&", "Missing"]);
 }
 
+/// Parameters of function types in the type a function returns are not its
+/// own.
+#[test]
+fn parameters_are_the_functions_own() {
+    let dir = Headers::new(
+        "own-parameters",
+        &[(
+            "p.hpp",
+            "template <class T> struct Fn {};\nFn<void(int x)> a(char c);\nvoid (*b(int s, void (*fn)(int)))(int);\n\
+             auto c(int n) -> Fn<void(long q)>;\ntemplate <class T> Fn<void(int x)> d(T t);\ntemplate <class T> auto e(T t) -> Fn<void(long q)>;\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["p.hpp"]}));
+    for (path, expected) in [
+        ("a", &["char"][..]),
+        ("b", &["int", "void ( * ) ( int )"]),
+        ("c", &["int"]),
+        ("d", &["T"]),
+        ("e", &["T"]),
+    ] {
+        let signature = find(&found.items, path).signature.as_ref().unwrap();
+        let types: Vec<&str> = (signature.params.iter())
+            .map(|p| p.ty.as_deref().unwrap())
+            .collect();
+        assert_eq!(types, expected, "{path}");
+    }
+}
+
+/// A macro before a type is not part of it, but one may be the type.
+#[test]
+fn macros_in_parameters() {
+    let source = "#define SAL __attribute__((unused))\n#define UINT unsigned int\n#define IN\n#include \"q.hpp\"\n\
+                  void f(SAL int a, SAL const char *b, UINT c, UINT const d, IN int e, OTHER int g, UINT);\n";
+    let dir = Headers::new(
+        "macro-parameters",
+        &[
+            ("p.hpp", source),
+            ("q.hpp", "#define OTHER __attribute__((unused))\n"),
+        ],
+    );
+    let found = dir.extract(json!({"paths": ["p.hpp"]}));
+    let signature = find(&found.items, "f").signature.as_ref().unwrap();
+    let types: Vec<&str> = (signature.params.iter())
+        .map(|p| p.ty.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "int",
+            "const char *",
+            "UINT",
+            "UINT const",
+            "int",
+            "int",
+            "UINT"
+        ]
+    );
+}
+
+/// What is in a group with its class is not in it on its own.
+#[test]
+fn overloaded_members_of_a_group() {
+    let dir = Headers::new(
+        "group-overloads",
+        &[(
+            "g.hpp",
+            "/** \\defgroup g G\n * @{ */\nstruct S {\nvoid f(int);\nvoid f(char);\nvoid h();\n};\nvoid k(int);\nvoid k(char);\n/** @} */\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["g.hpp"]}));
+    let groups = |path| -> Vec<&String> {
+        let item = find(&found.items, path);
+        item.declarations().flat_map(|i| &i.groups).collect()
+    };
+    assert_eq!(groups("S"), ["g"]);
+    assert!(groups("S::f").is_empty() && groups("S::h").is_empty());
+    assert_eq!(groups("k"), ["g", "g"]);
+}
+
 /// Pages: each comment below its signature, and copies of one of them.
 #[tokio::test]
 async fn overloads_are_shown_and_copied_apart() {

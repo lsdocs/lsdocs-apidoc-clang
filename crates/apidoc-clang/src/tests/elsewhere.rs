@@ -390,3 +390,21 @@ async fn groups_and_copies_reach_a_page() {
     assert_eq!(text.matches("How many.").count(), 2, "{text}");
     assert!(!text.contains("Not in it."), "{text}");
 }
+
+/// Overloads that differ in what is after their parameters.
+#[test]
+fn named_overloads_by_their_qualifiers() {
+    let source = "namespace std { template <class K> struct map {}; }\nstruct V {\nvoid r() &;\nvoid r() &&;\n\
+                  const int *b() const;\nauto b() -> const int *;\nvoid s(std::map<int> &m);\nvoid s(int);\n};\nint x;\n\
+                  /** \\fn void V::r() &&\n * Moved. */\n/** \\fn auto V::b() -> const int *\n * Not const. */\n/** \\fn void V::s(map<int> &x)\n * Map. */\n";
+    let dir = Headers::new("named-qualifiers", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let docs_of = |path| -> Vec<Option<&str>> {
+        let item = find(&found.items, path);
+        item.overloads.iter().map(|i| i.docs.as_deref()).collect()
+    };
+    assert_eq!(docs_of("V::r"), [None, Some("Moved.")]);
+    assert_eq!(docs_of("V::b"), [None, Some("Not const.")]);
+    assert_eq!(docs_of("V::s"), [Some("Map."), None]);
+}

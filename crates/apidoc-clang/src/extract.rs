@@ -1467,6 +1467,7 @@ impl Walker<'_> {
 fn ungroup(items: &mut [Item], groups: &[String]) {
     for item in items {
         item.groups.retain(|g| !groups.contains(g));
+        ungroup(&mut item.overloads, groups);
         ungroup(&mut item.members, groups);
     }
 }

@@ -5,26 +5,17 @@ use clang::token::TokenKind;
 use clang::{Entity, EntityKind};
 use lsdocs_apidoc::{Item, Param, ParamKind};
 
+use crate::text;
+
 /// The parameters of the function `entity`, with their types as written.
 pub(crate) fn parameters(entity: &Entity) -> Vec<Param> {
-    let mut out: Vec<Param> = entity
-        .get_children()
+    let mut out: Vec<Param> = own_parameters(entity)
         .iter()
-        .filter(|c| c.get_kind() == EntityKind::ParmDecl)
         .map(|c| {
             let name = c.get_name().unwrap_or_default();
-            let tokens = c.get_range().map(|r| r.tokenize()).unwrap_or_default();
-            let words = tokens
-                .iter()
-                .filter(|t| t.get_kind() != TokenKind::Comment)
-                .map(|t| t.get_spelling());
-            let mut ty: Vec<String> = words.take_while(|w| w != "=").collect();
-            if let Some(at) = ty.iter().rposition(|w| *w == name) {
-                ty.remove(at);
-            }
             Param {
+                ty: Some(type_of(c, &name)),
                 name,
-                ty: Some(ty.join(" ")),
                 default: None,
                 kind: ParamKind::Normal,
             }
@@ -41,12 +32,66 @@ pub(crate) fn parameters(entity: &Entity) -> Vec<Param> {
     out
 }
 
-/// The parameters a comment names a function with, and whether that is a
-/// `const` one.
+/// The parameters of the function `entity`, not those of a function type
+/// in what it returns.
+fn own_parameters<'tu>(entity: &Entity<'tu>) -> Vec<Entity<'tu>> {
+    if let Some(own) = entity.get_arguments().filter(|own| !own.is_empty()) {
+        return own;
+    }
+    // libclang gives none for a template: they are the first ones after
+    // its name.
+    let types = entity.get_type().and_then(|t| t.get_argument_types());
+    let count = types.map_or(0, |t| t.len());
+    let at = |e: &Entity| e.get_location().map(|l| l.get_expansion_location().offset);
+    let name = at(entity);
+    let mut own: Vec<Entity> = entity
+        .get_children()
+        .into_iter()
+        .filter(|c| c.get_kind() == EntityKind::ParmDecl && at(c) > name)
+        .collect();
+    own.sort_by_key(|c| at(c));
+    own.truncate(count);
+    own
+}
+
+/// The type of `parameter`, called `name`, as written.
+fn type_of(parameter: &Entity, name: &str) -> String {
+    let tokens = text::written(parameter)
+        .map(|r| r.tokenize())
+        .unwrap_or_default();
+    let words = tokens
+        .iter()
+        .filter(|t| t.get_kind() != TokenKind::Comment)
+        .map(|t| t.get_spelling());
+    let mut ty: Vec<String> = words.take_while(|w| w != "=").collect();
+    if let Some(at) = ty.iter().rposition(|w| w == name) {
+        ty.remove(at);
+    }
+    // A macro before it (`_In_ int`) is none of it, but the macro may be
+    // the type (`UINT const`).
+    let from_macro = parameter.get_range().is_some_and(|r| {
+        let start = r.get_start();
+        start.get_spelling_location() != start.get_expansion_location()
+    });
+    let is_word = |w: &String| w.starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let names = |w: &String| is_word(w) && w != "const" && w != "volatile";
+    if from_macro && ty.get(1).is_some_and(is_word) && ty[1..].iter().any(names) {
+        ty.remove(0);
+    }
+    if ty.is_empty() {
+        return parameter
+            .get_type()
+            .map_or_else(String::new, |t| t.get_display_name());
+    }
+    ty.join(" ")
+}
+
+/// The parameters a comment names a function with, and the qualifiers
+/// after them (`const`, `&&`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Written {
     parameters: Vec<Vec<String>>,
-    is_const: bool,
+    qualifiers: Vec<String>,
 }
 
 impl Written {
@@ -84,10 +129,13 @@ impl Written {
         if parameters == [Vec::<String>::new()] || parameters == [["void"]] {
             parameters.clear();
         }
-        let is_const = rest.any(|w| w == "const");
+        let qualifiers = rest
+            .take_while(|w| ["const", "volatile", "&"].contains(&w.as_str()))
+            .cloned()
+            .collect();
         Some(Self {
             parameters,
-            is_const,
+            qualifiers,
         })
     }
 
@@ -98,24 +146,38 @@ impl Written {
 
     /// Whether they are those of `item`, a function.
     pub fn are_of(&self, item: &Item) -> bool {
-        let params = item.signature.as_ref().map_or(&[][..], |s| &s.params);
-        params.len() == self.parameters.len()
-            && params
-                .iter()
-                .zip(&self.parameters)
-                .all(|(own, given)| is_type(&words(own.ty.as_deref().unwrap_or_default()), given))
+        self.fit(item, <[String]>::to_vec)
     }
 
-    /// Which of the overloads of `item` has them: of a `const` and
-    /// another one, the one that is as written.
+    /// [`Written::are_of`], the types as `simplify` leaves them.
+    fn fit(&self, item: &Item, simplify: fn(&[String]) -> Vec<String>) -> bool {
+        let params = item.signature.as_ref().map_or(&[][..], |s| &s.params);
+        params.len() == self.parameters.len()
+            && params.iter().zip(&self.parameters).all(|(own, given)| {
+                let own = words(own.ty.as_deref().unwrap_or_default());
+                is_type(&simplify(&own), &simplify(given))
+            })
+    }
+
+    /// Which of the overloads of `item` has them: of those that differ in
+    /// their qualifiers, the one that is as written. If none has, the only
+    /// one that does but for `const` and the scopes of types.
     pub fn overload(&self, item: &Item) -> Option<usize> {
-        let found: Vec<usize> = (0..item.overloads.len())
-            .filter(|&i| self.are_of(&item.overloads[i]))
-            .collect();
+        let fitting = |simplify: fn(&[String]) -> Vec<String>| -> Vec<usize> {
+            (0..item.overloads.len())
+                .filter(|&i| self.fit(&item.overloads[i], simplify))
+                .collect()
+        };
+        let found = fitting(<[String]>::to_vec);
+        if found.is_empty() {
+            return <[usize; 1]>::try_from(fitting(unqualified))
+                .ok()
+                .map(|[only]| only);
+        }
         let as_written = |i: &&usize| {
             let text = item.overloads[**i].signature.as_ref();
             let text = text.and_then(|s| s.text.as_deref()).unwrap_or_default();
-            Self::read(text, item.name()).is_some_and(|own| own.is_const == self.is_const)
+            Self::read(text, item.name()).is_some_and(|own| own.qualifiers == self.qualifiers)
         };
         found.iter().find(as_written).or(found.first()).copied()
     }
@@ -133,6 +195,25 @@ fn words(text: &str) -> Vec<String> {
             _ => out.push(c.to_string()),
         }
         in_word = word;
+    }
+    out
+}
+
+/// The words of a type without `const` and the scopes of names.
+fn unqualified(ty: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < ty.len() {
+        let scope =
+            ty.get(i + 1).is_some_and(|w| w == ":") && ty.get(i + 2).is_some_and(|w| w == ":");
+        if scope {
+            i += 3;
+            continue;
+        }
+        if ty[i] != "const" {
+            out.push(ty[i].clone());
+        }
+        i += 1;
     }
     out
 }
