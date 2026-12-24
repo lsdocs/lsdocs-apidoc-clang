@@ -77,10 +77,12 @@
 //! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
 //!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
 //!   `\return`, `\throws` and the like as sections and Doxygen's markup
-//!   (`\c`, `\b`, `\code`, `-#` lists), both also with `@`. The markup is
+//!   (`\c`, `\b`, `\code`, `-#` lists, `\section`), both also with `@`. The markup is
 //!   read by parser-myst; with another parser it is text. The references
 //!   `\ref name`, `\link name text \endlink` and `#name` are links in the
-//!   header's domain with any parser. A code block without a language is
+//!   header's domain with any parser; so are `name()`, `::name` and `a::b`
+//!   if they name an item in scope. The first two also link to a section or
+//!   `\anchor` of the headers' comments. A code block without a language is
 //!   in the header's. A header's `@file` comment documents the
 //!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
 //!   The text from `\internal` to `\endinternal`, or to the end of the

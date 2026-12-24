@@ -120,6 +120,17 @@ A page you write at the path of a generated one takes its place, and links
 to an item go to the written page that places it. Excluding a header leaves
 its namespaces: exclude them by their names.
 
+## References
+
+`\ref name`, `\link name text \endlink` and `#name` are references to an
+item; one that finds nothing is a warning. `\ref` and `\link` also find a
+section (`\section name title`, `\subsection`, `\subsubsection`,
+`\paragraph`) or an `\anchor name` in the comments of the headers.
+
+In text, `name()`, `::name` and `a::b` link to the item of that name in the
+scope of the comment or one around it, and stay text if there is none. In
+inline code (`` `name()` ``) they always stay text.
+
 ## Documentation from elsewhere
 
 A comment that names an item documents that item, wherever it is in the
@@ -148,8 +159,8 @@ goes for an item with `\private`, and for the text from `\internal` to
 ## Known limitations
 
 - Problems lsdocs finds in doc comments point into the header, except
-  in a file's `@file` comment and in a comment inherited from a method
-  overridden in another file: those are reported without a place.
+  in a comment inherited from a method overridden in another file: those
+  are reported without a place.
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item, with the signature and the comment of each: a
@@ -159,7 +170,10 @@ goes for an item with `\private`, and for the text from `\internal` to
   only directories no other directory holds are include directories: a
   nested entry sets its `language`, `doc_format` and `doc_style` and
   nothing else.
-- Doxygen's markup (`\c`, `\code`) is read by parser-myst alone: with
+- `\ref` finds the sections and anchors of the headers' comments, not
+  those of pages. `\image` is shown as text.
+- A header's own `\file` comment is not shown on its generated page.
+- Doxygen's markup (`\c`, `\code`, `\section`) is read by parser-myst alone: with
   another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`
   (or the defaults) maps are documented: files with no extension cannot

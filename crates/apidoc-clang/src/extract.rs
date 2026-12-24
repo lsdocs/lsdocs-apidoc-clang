@@ -14,7 +14,7 @@ use clang::diagnostic::Severity as ClangSeverity;
 use clang::source::File;
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
-    DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
+    DocNode, DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
 };
 use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use lsdocs_apidoc_plugin::{Language, Run};
 use crate::Lang;
 use crate::marks::{Marks, Named, bare};
 use crate::overloads;
-use crate::text::{self, Stop};
+use crate::text::{self, Of, Stop};
 
 /// libclang allows one `Clang` at a time in a process.
 static CLANG: Mutex<()> = Mutex::new(());
@@ -395,6 +395,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut seen = HashSet::new();
     let mut named = Vec::new();
     let mut openings = BTreeMap::new();
+    let labels = RefCell::default();
     let mut included: BTreeSet<PathBuf> = BTreeSet::new();
     let total = headers.len();
     for (parsed, header) in headers.into_iter().enumerate() {
@@ -492,6 +493,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             seen: &mut seen,
             marks: Marks::read(&source, &inactive),
             taken: RefCell::default(),
+            labels: &labels,
             openings: &mut openings,
             scopes: Vec::new(),
         };
@@ -500,8 +502,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         item.domain = Some(lang.domain().to_owned());
         item.construct = Some("header".to_owned());
         item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
-        if let Some(doc) =
-            text::file_comment(&source, settings.internal).and_then(|d| walker.doc(&d, None, None))
+        if let Some(doc) = text::file_comment(&source, settings.internal)
+            .and_then(|(text, range)| walker.doc(&text, Some(range), Of::File))
         {
             doc.set(&mut item);
         }
@@ -553,7 +555,32 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             found.diagnostics.push(problem);
         }
     }
+    refer_to_labels(&mut found.items, &labels.into_inner());
     Ok(found)
+}
+
+/// Makes the `\ref`s and `\link`s in the comments of `items` to one of
+/// `labels` references to it.
+fn refer_to_labels(items: &mut [Item], labels: &BTreeSet<String>) {
+    for item in items {
+        for recorded in &mut item.docs_nodes {
+            if let DocNode::Role {
+                domain,
+                role,
+                target,
+                ..
+            } = &mut recorded.node
+                // `#name` is an item's.
+                && !recorded.original.starts_with('#')
+                && labels.contains(target)
+            {
+                "std".clone_into(domain);
+                "ref".clone_into(role);
+            }
+        }
+        refer_to_labels(&mut item.overloads, labels);
+        refer_to_labels(&mut item.members, labels);
+    }
 }
 
 /// `path` without `.` and `..`, which need not be there.
@@ -913,6 +940,8 @@ struct Walker<'a> {
     marks: Marks,
     /// The comments read as a declaration's: where, and its name.
     taken: RefCell<Vec<((usize, usize), String)>>,
+    /// The sections and anchors in the comments of any header.
+    labels: &'a RefCell<BTreeSet<String>>,
     openings: &'a mut Openings,
     /// The lines of its namespaces and records, and their paths.
     scopes: Vec<((u32, u32), Vec<String>)>,
@@ -955,7 +984,7 @@ impl Walker<'_> {
             };
             let text = text::strip_own(raw, name, self.internal);
             let private = text::is_private(raw, name);
-            let doc = self.doc(&text, Some(named.range), name);
+            let doc = self.doc(&text, Some(named.range), Of::Item(name));
             if doc.is_none() && !private {
                 continue;
             }
@@ -973,28 +1002,17 @@ impl Walker<'_> {
 
     /// A stripped comment's text with its Doxygen references as nodes,
     /// and where its runs are in the source, from the comment at
-    /// `range` of the file if it is there, of the declaration `name`.
-    fn doc(
-        &self,
-        stripped: &str,
-        range: Option<(usize, usize)>,
-        name: Option<&str>,
-    ) -> Option<Doc> {
+    /// `range` of the file if it is there, that of `of`.
+    fn doc(&self, stripped: &str, range: Option<(usize, usize)>, of: Of<'_>) -> Option<Doc> {
         let converted = text::convert(stripped, self.lang.domain());
         if converted.docs.trim().is_empty() {
             return None;
         }
+        self.labels
+            .borrow_mut()
+            .extend(converted.labels.iter().cloned());
         let map = range
-            .map(|range| {
-                text::map(
-                    self.source,
-                    range,
-                    name,
-                    stripped,
-                    self.internal,
-                    &converted,
-                )
-            })
+            .map(|range| text::map(self.source, range, of, stripped, self.internal, &converted))
             .unwrap_or_default();
         Some(Doc {
             text: converted.docs,
@@ -1010,7 +1028,11 @@ impl Walker<'_> {
         let name = name.as_deref();
         let range = self.comment_range(entity, &raw);
         self.took(range, name);
-        self.doc(&text::strip_own(&raw, name, self.internal), range, name)
+        self.doc(
+            &text::strip_own(&raw, name, self.internal),
+            range,
+            Of::Item(name),
+        )
     }
 
     /// Notes that the comment at `range` is that of the declaration `name`.
@@ -1332,12 +1354,18 @@ impl Walker<'_> {
         }
         // An override says what it overrides, unless it says more.
         if item.docs.is_none()
-            && let Some(doc) = entity
+            && let Some((mut doc, base)) = entity
                 .get_overridden_methods()
                 .into_iter()
                 .flatten()
-                .find_map(|m| self.comment(&m))
+                .find_map(|m| Some((self.comment(&m)?, m)))
         {
+            let path = path_of(&base);
+            for recorded in &mut doc.nodes {
+                if let DocNode::Mention { scope, .. } = &mut recorded.node {
+                    *scope = Some(path.clone());
+                }
+            }
             doc.set(&mut item);
         }
         Some(item)
@@ -1452,7 +1480,7 @@ impl Walker<'_> {
             let name = name.as_deref();
             self.took(Some(range), name);
             let text = text::strip_own(&raw, name, self.internal);
-            if let Some(doc) = self.doc(&text, Some(range), name) {
+            if let Some(doc) = self.doc(&text, Some(range), Of::Item(name)) {
                 doc.set(&mut item);
             }
             if text::is_private(&raw, name) {
@@ -1479,6 +1507,21 @@ fn in_header(entity: &Entity) -> bool {
         .get_location()
         .is_some_and(|name| name.is_in_main_file())
         || entity.is_in_main_file()
+}
+
+/// The names of what `entity` is in, and its own.
+fn path_of(entity: &Entity) -> Vec<String> {
+    let mut path = Vec::from_iter(entity.get_name());
+    let mut around = entity.get_semantic_parent();
+    while let Some(parent) = around {
+        around = parent.get_semantic_parent();
+        // The outermost is the file.
+        if around.is_some() {
+            path.extend(parent.get_name());
+        }
+    }
+    path.reverse();
+    path
 }
 
 /// Whether `entity`'s comment makes it private.

@@ -996,6 +996,165 @@ fn references_with_a_title() {
     }
 }
 
+/// What may name an item is a mention, unless a command takes it.
+#[test]
+fn names_are_mentions() {
+    for (text, rest, expected) in [
+        (
+            "Runs add(), (sub()) and ::mul; std::string.",
+            "Runs $, ($) and $; $.",
+            &["add()", "sub()", "mul", "std::string"][..],
+        ),
+        (
+            "Of Vec::add(Vec, int) and ns::~T().",
+            "Of $(Vec, int) and $.",
+            &["Vec::add", "ns::~T()"],
+        ),
+        ("\\return add() or 0", "\\return $ or 0", &["add()"]),
+        ("\\param x sub() of it", "\\param x $ of it", &["sub()"]),
+        ("\\see add() for more", "\\see $ for more", &["add()"]),
+        ("\\sa add() for more", "\\sa $ for more", &["add()"]),
+        (
+            "One\\n add() or \\n sub()",
+            "One\\n $ or \\n $",
+            &["add()", "sub()"],
+        ),
+        ("\\f$x\\f$ add()", "\\f$x\\f$ $", &["add()"]),
+        // Names the framework reads, or the parser.
+        ("\\see add(), ns::sub()", "\\see add(), ns::sub()", &[]),
+        ("\\sa add()", "\\sa add()", &[]),
+        ("\\copydoc ns::add()", "\\copydoc ns::add()", &[]),
+        ("\\throws ns::E if so", "\\throws ns::E if so", &[]),
+        (
+            "Use \\c add() and `add()`",
+            "Use \\c add() and `add()`",
+            &[],
+        ),
+        ("``` \nadd()\n```", "``` \nadd()\n```", &[]),
+        ("\\code\nadd()\n\\endcode", "\\code\nadd()\n\\endcode", &[]),
+        // No names.
+        (
+            "() add(1) a.add() http://a::b A<T>::b :: 1::2 a:::b a::",
+            "() add(1) a.add() http://a::b A<T>::b :: 1::2 a:::b a::",
+            &[],
+        ),
+    ] {
+        let converted = super::text::convert(text, "c");
+        let mut docs = converted.docs.clone();
+        let mut found = Vec::new();
+        for (i, node) in converted.nodes.iter().enumerate() {
+            docs = docs.replace(&placeholder(i), "$");
+            let DocNode::Mention { domain, target, .. } = &node.node else {
+                panic!("{node:?}");
+            };
+            assert_eq!(domain, "c");
+            assert_eq!(node.original.trim_start_matches("::"), target);
+            found.push(target.as_str());
+        }
+        assert_eq!(docs, rest);
+        assert_eq!(found, expected, "{text}");
+    }
+}
+
+/// An override with no comment has its base's, read where that is.
+#[test]
+fn inherited_mentions_are_seen_from_the_base() {
+    let dir = Headers::new(
+        "inherited-mentions",
+        &[(
+            "h.hpp",
+            "struct B {\n  /** Unlike stop(). */\n  virtual void run();\n  void stop();\n};\nstruct D : B {\n  void run() override;\n};\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["h.hpp"]}));
+    let scope = |name: &str| match &find(&found.items, name).docs_nodes[0].node {
+        DocNode::Mention { target, scope, .. } => {
+            assert_eq!(target, "stop()");
+            scope.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(scope("B::run"), None);
+    assert_eq!(
+        scope("D::run"),
+        Some(vec!["B".to_owned(), "run".to_owned()])
+    );
+}
+
+/// References in parentheses, and to a label.
+#[test]
+fn references_in_parentheses() {
+    let plain = |target: &str| (target.to_owned(), None);
+    assert_eq!(
+        references("in-parens", "Adds (\\ref add), (#sub).", "Adds ($), ($)."),
+        [plain("add"), plain("sub")]
+    );
+    // Parentheses of their own are shown, and are not of the name.
+    let titled = |target: &str, title: &str| (target.to_owned(), Some(title.to_owned()));
+    assert_eq!(
+        references(
+            "own-parens",
+            "\\ref add(), #sub(), \\ref T::operator()() and \\link add() it\\endlink",
+            "$, $, $ and $"
+        ),
+        [
+            titled("add", "add()"),
+            titled("sub", "sub()"),
+            titled("T::operator()", "T::operator()()"),
+            titled("add", "it"),
+        ]
+    );
+    assert_eq!(
+        references("operators", "\\ref T::operator()", "$"),
+        [plain("T::operator()")]
+    );
+}
+
+/// `\ref` to a section or an anchor of any header, which wins over an item.
+#[test]
+fn references_to_labels() {
+    let dir = Headers::new(
+        "labels",
+        &[
+            (
+                "a.h",
+                "/** Uses \\ref how, \\ref here \"this\", \\link f it\\endlink, \\ref g, #f.\n * `\\anchor g` */\nvoid f(void);\n",
+            ),
+            (
+                "b.h",
+                "/** @file\n * \\subsection how How it works\n * An \\anchor here, an anchor. */\n/** \\section f F\n * \\code\n * \\anchor g\n * \\endcode */\nvoid g(void);\n",
+            ),
+        ],
+    );
+    let found = dir.extract(json!({"paths": ["a.h", "b.h"]}));
+    let targets: Vec<String> = find(&found.items, "f")
+        .docs_nodes
+        .iter()
+        .map(|n| match &n.node {
+            DocNode::Role {
+                domain,
+                role,
+                target,
+                title,
+            } => format!(
+                "{domain}:{role} {target} {}",
+                title.as_deref().unwrap_or("-")
+            ),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "std:ref how -",
+            "std:ref here this",
+            "std:ref f it",
+            "c:obj g -",
+            "c:obj f -"
+        ]
+    );
+}
+
 /// Links that nothing closes are looked at once.
 #[test]
 fn many_open_links_are_read_fast() {
@@ -1521,6 +1680,74 @@ fn internal_text_of_joined_and_file_comments() {
         find(&found.items, "f").docs.as_deref(),
         Some("Brief.\nDetails.\nMore.")
     );
+}
+
+/// A table's row that is internal in part stays one row, each part with its
+/// place.
+#[test]
+fn internal_text_in_a_table_row() {
+    let comment = "/** Uses.\n *\n * | a | b |\n * |---|---|\n * | 1 | two \\internal secret \\endinternal words |\n * | 3 | \\internal 4 \\endinternal | */";
+    let file = format!("{comment}\nvoid f(void);\n{comment}\n#define M 1\n");
+    let dir = Headers::new("internal-row", &[("h.h", &file)]);
+    for (private, rows) in [
+        (false, "| 1 | two words |\n| 3 | |"),
+        (true, "| 1 | two secret words |\n| 3 | 4 |"),
+    ] {
+        let found = dir.extract(json!({"paths": ["h.h"], "private": private}));
+        for name in ["f", "M"] {
+            let item = find(&found.items, name);
+            let docs = item.docs.as_deref().unwrap();
+            assert_eq!(docs, format!("Uses.\n\n| a | b |\n|---|---|\n{rows}"));
+            let mapped: String = item
+                .docs_map
+                .iter()
+                .map(|p| {
+                    let text = &docs[p.text[0] as usize..p.text[1] as usize];
+                    assert_eq!(text, &file[p.source[0] as usize..p.source[1] as usize]);
+                    text
+                })
+                .collect();
+            assert_eq!(mapped, docs.replace('\n', ""));
+        }
+    }
+}
+
+/// What a file's own comment says has a place too.
+#[test]
+fn file_comments_are_placed() {
+    for (name, file) in [
+        (
+            "block",
+            "#pragma once\n/**\n * @file\n * The *file*, see \\ref f.\n *\n * More.\n */\nvoid f(void);\n",
+        ),
+        (
+            "crlf",
+            "/**\r\n * \\file h.h\r\n * The *file*, see \\ref f.\r\n *\r\n * More.\r\n */\r\nvoid f(void);\r\n",
+        ),
+        (
+            "lines",
+            "/// The *file*, see \\ref f.\n///\n/// @file\n/// More.\n\nvoid f(void);\n",
+        ),
+        (
+            "last",
+            "void f(void);\n/*! \\file\n    The *file*, see \\ref f.\n\n    More. */",
+        ),
+    ] {
+        let dir = Headers::new(&format!("file-{name}"), &[("h.h", file)]);
+        let found = dir.extract(json!({"paths": ["h.h"]}));
+        let header = &found.items[0];
+        assert_eq!(header.location.as_ref().unwrap().file, "h.h");
+        let mapped: Vec<&str> = header
+            .docs_map
+            .iter()
+            .map(|p| &file[p.source[0] as usize..p.source[1] as usize])
+            .collect();
+        assert_eq!(
+            mapped,
+            ["The *file*, see ", "\\ref f", ".", "More."],
+            "{name}"
+        );
+    }
 }
 
 /// A comment's lines are found in it, not in the one joined to it.

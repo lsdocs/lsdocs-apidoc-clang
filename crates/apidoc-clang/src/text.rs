@@ -4,7 +4,9 @@ use crate::marks::{bare, naming};
 use clang::Entity;
 use clang::source::SourceRange;
 use clang::token::TokenKind;
-use lsdocs_apidoc::docstring::{closes, fence, leaves_item, list_content};
+use lsdocs_apidoc::docstring::{
+    closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
+};
 use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, placeholder};
 
 /// Declarations longer than this put each parameter on its own line.
@@ -378,11 +380,20 @@ pub(crate) fn comments(raw: &str) -> Vec<Vec<Line<'_>>> {
     out
 }
 
+/// A line of a comment, or part of one that is internal in part.
+#[derive(Debug)]
+struct Part<'a> {
+    line: Line<'a>,
+    internal: bool,
+    /// Whether it goes on the line of the part before it.
+    goes_on: bool,
+}
+
 /// The comments of a declaration.
 #[derive(Debug, Default)]
 struct Own<'a> {
-    /// Their lines, and whether each is internal.
-    lines: Vec<(Line<'a>, bool)>,
+    /// Their lines.
+    lines: Vec<Part<'a>>,
     /// Whether `\internal` starts a line of them.
     internal: bool,
     /// Whether `\private` starts a line of them.
@@ -489,11 +500,11 @@ impl<'a> Own<'a> {
                     .iter()
                     .any(|c| find_command(&line[end..], c).is_some())
             {
-                self.push((at, &line[..end]), *internal);
+                self.push((at, &line[..end]), *internal, false);
                 self.add_line((at + end, &line[end..]), code, internal);
                 return;
             }
-            self.push((at, line), *internal);
+            self.push((at, line), *internal, false);
             return;
         }
         // The braces around a group's members.
@@ -508,19 +519,21 @@ impl<'a> Own<'a> {
         }
         // A group tag is about the item, wherever it is.
         if matches!(command(line.trim_start()), Some("ingroup" | "group")) {
-            self.push((at, line), false);
+            self.push((at, line), false, false);
             return;
         }
+        // What follows a command starts a line, except in a table's row.
+        let in_row = line.trim_start().starts_with('|');
         let mut split = false;
         loop {
             let name = if *internal { "endinternal" } else { "internal" };
             let Some(found) = find_command(line, name) else {
                 if !(split && line.trim().is_empty()) {
-                    self.push((at, line), *internal);
+                    self.push((at, line), *internal, split && in_row);
                 }
                 break;
             };
-            self.push((at, line[..found].trim_end()), *internal);
+            self.push((at, line[..found].trim_end()), *internal, split && in_row);
             split = true;
             *internal = !*internal;
             let end = found + 1 + name.len();
@@ -528,20 +541,34 @@ impl<'a> Own<'a> {
         }
     }
 
-    /// Adds a line, unless a `\cond` hides it.
-    fn push(&mut self, line: Line<'a>, internal: bool) {
+    /// Adds a line or part of one, unless a `\cond` hides it.
+    fn push(&mut self, line: Line<'a>, internal: bool, goes_on: bool) {
         if self.conds == 0 {
-            self.lines.push((line, internal));
+            self.lines.push(Part {
+                line,
+                internal,
+                goes_on,
+            });
         }
     }
 
-    /// The lines to show, with the internal ones if `internal`.
-    fn shown(self, internal: bool) -> Vec<Line<'a>> {
-        self.lines
-            .into_iter()
-            .filter(|&(_, is_internal)| internal || !is_internal)
-            .map(|(line, _)| line)
-            .collect()
+    /// The lines to show, in parts, with the internal ones if `internal`.
+    fn shown(self, internal: bool) -> Vec<Vec<Line<'a>>> {
+        let mut out: Vec<Vec<Line<'a>>> = Vec::new();
+        // Whether a part of the current line is shown already.
+        let mut started = false;
+        for part in self.lines {
+            started &= part.goes_on;
+            if part.internal && !internal {
+                continue;
+            }
+            match out.last_mut() {
+                Some(line) if started => line.push(part.line),
+                _ => out.push(vec![part.line]),
+            }
+            started = true;
+        }
+        out
     }
 }
 
@@ -551,9 +578,9 @@ impl<'a> Own<'a> {
 pub(crate) fn is_private(raw: &str, name: Option<&str>) -> bool {
     let own = Own::read(raw, name);
     let says = |internal: bool| {
-        own.lines.iter().any(|((_, line), of)| {
-            let text = line.trim_start();
-            *of == internal
+        own.lines.iter().any(|part| {
+            let text = part.line.1.trim_start();
+            part.internal == internal
                 && !text.is_empty()
                 && !command(text).is_some_and(|name| NO_PROSE.contains(&name))
         })
@@ -614,40 +641,102 @@ fn find_command(line: &str, name: &str) -> Option<usize> {
 /// The comment `raw` without its markers (see [`comments`]), dedented.
 #[cfg(test)]
 fn strip(raw: &str) -> String {
-    let lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
-    dedent(&lines)
+    let lines = comments(raw).into_iter().flatten().map(|line| vec![line]);
+    Stripped::dedent(&lines.collect::<Vec<_>>()).text
+}
+
+/// What a comment documents.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Of<'a> {
+    /// The declaration of this name, if it is known (see [`Own`]).
+    Item(Option<&'a str>),
+    /// Its file (see [`file_comment`]).
+    File,
+}
+
+/// The text of a comment without its markers, and where it is in it.
+#[derive(Debug, Default)]
+struct Stripped {
+    text: String,
+    /// In order, without the line ends.
+    runs: Vec<Run>,
+}
+
+/// `len` bytes from `text` on in [`Stripped::text`], which are those from
+/// `source` on in the comment.
+#[derive(Debug)]
+struct Run {
+    text: usize,
+    source: usize,
+    len: usize,
 }
 
 /// The comment `raw` of the declaration `name` (see [`Own`]) without its
 /// markers, dedented, with its internal text if `internal`.
 pub(crate) fn strip_own(raw: &str, name: Option<&str>, internal: bool) -> String {
-    dedent(&Own::read(raw, name).shown(internal))
+    Stripped::read(raw, Of::Item(name), internal).text
 }
 
-/// `lines` joined, without the indentation all share and blank lines
-/// around them.
-fn dedent(mut lines: &[Line<'_>]) -> String {
-    while let [(_, first), rest @ ..] = lines
-        && first.trim().is_empty()
-    {
-        lines = rest;
+impl Stripped {
+    /// The comment `raw` of `of`, with its internal text if `internal`.
+    fn read(raw: &str, of: Of<'_>, internal: bool) -> Self {
+        let own = match of {
+            Of::Item(name) => Own::read(raw, name),
+            Of::File => {
+                let mut lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
+                let Some(at) = lines.iter().position(|(_, l)| is_file_line(l)) else {
+                    return Self::default();
+                };
+                lines.remove(at);
+                let mut own = Own::default();
+                own.add(lines);
+                own
+            }
+        };
+        Self::dedent(&own.shown(internal))
     }
-    while let [rest @ .., (_, last)] = lines
-        && last.trim().is_empty()
-    {
-        lines = rest;
+
+    /// `lines`, each in parts, joined, without the indentation all share
+    /// and blank lines around them.
+    fn dedent(mut lines: &[Vec<Line<'_>>]) -> Self {
+        let is_blank = |line: &[Line<'_>]| line.iter().all(|(_, l)| l.trim().is_empty());
+        while let [first, rest @ ..] = lines
+            && is_blank(first)
+        {
+            lines = rest;
+        }
+        while let [rest @ .., last] = lines
+            && is_blank(last)
+        {
+            lines = rest;
+        }
+        let margin = lines
+            .iter()
+            .filter(|line| !is_blank(line))
+            .filter_map(|line| Some(indent(line.first()?.1)))
+            .min()
+            .unwrap_or(0);
+        let mut out = Self::default();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.text.push('\n');
+            }
+            for (j, &(at, part)) in line.iter().enumerate() {
+                let skip = if j == 0 { margin.min(part.len()) } else { 0 };
+                let part = part.get(skip..).unwrap_or_default();
+                if part.is_empty() {
+                    continue;
+                }
+                out.runs.push(Run {
+                    text: out.text.len(),
+                    source: at + skip,
+                    len: part.len(),
+                });
+                out.text.push_str(part);
+            }
+        }
+        out
     }
-    let margin = lines
-        .iter()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(_, l)| indent(l))
-        .min()
-        .unwrap_or(0);
-    lines
-        .iter()
-        .map(|(_, l)| l.get(margin..).unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// A doc comment's text with Doxygen's references taken out: each is a
@@ -659,21 +748,26 @@ pub(crate) struct Converted {
     /// The node each token stands for, in token order.
     pub nodes: Vec<RecordedNode>,
     /// Which runs of `docs` come from which of the stripped comment.
-    parts: Vec<Part>,
+    parts: Vec<Taken>,
+    /// The names of the sections and anchors in the text, for `\ref`.
+    pub labels: Vec<String>,
 }
 
 /// A run of [`Converted::docs`] and the run of the stripped comment it
 /// was taken from, as `[start, end)` byte offsets in each.
 #[derive(Debug, Clone, Copy)]
-struct Part {
+struct Taken {
     docs: [usize; 2],
     stripped: [usize; 2],
+    /// Whether it is a token: not the same bytes.
+    token: bool,
 }
 
 /// Doxygen's references in a stripped comment taken out as nodes (see
 /// [`Converted`]): `\ref name` (or `\ref name "title"`),
-/// `\link name text \endlink` and `#name`,
-/// each a [`DocNode::Role`] of `domain`. Everything else stays: sections
+/// `\link name text \endlink` and `#name`, each a [`DocNode::Role`] of
+/// `domain`, and what may be one (`name()`, `a::b`), a
+/// [`DocNode::Mention`]. Everything else stays: sections
 /// (`\param`, `@return`, ...) are the docstring parser's, and markup
 /// (`\c`, `\code`) the markup parser's. Code is left as written: in
 /// backticks, fences, `\code` and `\verbatim`.
@@ -695,6 +789,7 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
             b.plain(line, at);
             line.len()
         } else {
+            b.out.labels.extend(labels(line));
             let len = if at < open_to {
                 line.len()
             } else {
@@ -712,6 +807,110 @@ pub(crate) fn convert(text: &str, domain: &str) -> Converted {
         at += len + 1;
     }
     b.out
+}
+
+/// The names of the section `line` starts and of the anchors in it.
+fn labels(line: &str) -> Vec<String> {
+    let label = |rest: &str| rest.split_whitespace().next().map(str::to_owned);
+    let text = line.trim_start();
+    let section = command(text)
+        .filter(|name| SECTIONS.contains(name))
+        .and_then(|name| label(&text[1 + name.len()..]));
+    let mut out = Vec::from_iter(section);
+    let mut rest = line;
+    while let Some(at) = find_command(rest, "anchor") {
+        rest = &rest[at + "\\anchor".len()..];
+        // As the parser reads it.
+        out.extend(label(rest).map(|name| {
+            let name = name.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if name.ends_with("()") {
+                name.to_owned()
+            } else {
+                name.trim_end_matches(')').to_owned()
+            }
+        }));
+    }
+    out
+}
+
+/// The commands that name a section.
+const SECTIONS: [&str; 4] = ["section", "subsection", "subsubsection", "paragraph"];
+
+/// Whether `line` is a "see also" of nothing but names, which the framework
+/// reads.
+fn lists_names(line: &str) -> bool {
+    let line = line.trim();
+    let Some(name @ ("see" | "sa")) = command(line) else {
+        return false;
+    };
+    split_top(&line[1 + name.len()..])
+        .iter()
+        .all(|item| is_name(item) || is_url(item))
+}
+
+/// The commands the next word is text after. Others take it: a name, or a
+/// word to style.
+const TEXT_AFTER: [&str; 36] = [
+    "arg",
+    "attention",
+    "author",
+    "authors",
+    "brief",
+    "bug",
+    "copyright",
+    "date",
+    "deprecated",
+    "details",
+    "endcode",
+    "endinternal",
+    "endlink",
+    "endverbatim",
+    // The end of `\f$x\f$`.
+    "f",
+    "internal",
+    "invariant",
+    "li",
+    "n",
+    "note",
+    "par",
+    "post",
+    "pre",
+    "remark",
+    "remarks",
+    "result",
+    "return",
+    "returns",
+    "sa",
+    "see",
+    "short",
+    "since",
+    "test",
+    "todo",
+    "version",
+    "warning",
+];
+
+/// The name `word`, without its punctuation, starts with if it is one that
+/// Doxygen makes a link of: `name()`, `::name`, `a::b`, `a::b(int)`.
+fn mentioned(word: &str) -> Option<&str> {
+    let (name, _) = split_punct(word);
+    let name = match name.find('(') {
+        Some(at) if &name[at..] != "()" => &name[..at],
+        _ => name,
+    };
+    let path = name.strip_suffix("()").unwrap_or(name);
+    let is_part = |part: &str| {
+        let part = part.strip_prefix('~').unwrap_or(part);
+        part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    ((path.len() < name.len() || path.contains("::"))
+        && path
+            .strip_prefix("::")
+            .unwrap_or(path)
+            .split("::")
+            .all(is_part))
+    .then_some(name)
 }
 
 /// How long the first line of `text` is, with the lines the text of a
@@ -882,9 +1081,10 @@ impl Builder<'_> {
         }
         let from = self.out.docs.len();
         self.out.docs.push_str(text);
-        self.out.parts.push(Part {
+        self.out.parts.push(Taken {
             docs: [from, from + text.len()],
             stripped: [stripped, stripped + text.len()],
+            token: false,
         });
     }
 
@@ -894,9 +1094,10 @@ impl Builder<'_> {
         let token = placeholder(self.out.nodes.len());
         let from = self.out.docs.len();
         self.out.docs.push_str(&token);
-        self.out.parts.push(Part {
+        self.out.parts.push(Taken {
             docs: [from, from + token.len()],
             stripped,
+            token: true,
         });
         self.out.nodes.push(RecordedNode {
             node,
@@ -913,12 +1114,13 @@ impl Builder<'_> {
             words.push((at, word));
             at += word.len() + 1;
         }
+        let names = !lists_names(line);
         // Where the text not yet written starts.
         let mut run = 0;
         let mut in_code = false;
         let mut i = 0;
         while i < words.len() {
-            let (start, word) = words[i];
+            let (_, word) = words[i];
             // Backtick code spans pass through.
             if word.matches('`').count() % 2 == 1 {
                 in_code = !in_code;
@@ -927,7 +1129,22 @@ impl Builder<'_> {
                 i += 1;
                 continue;
             }
-            let Some((end, node, used)) = self.construct(line, &words, i) else {
+            // It may be in parentheses.
+            let word = word.trim_start_matches('(');
+            let start = words[i].0 + words[i].1.len() - word.len();
+            words[i] = (start, word);
+            let found = self.construct(line, &words, i).or_else(|| {
+                let taken = i > 0
+                    && command(words[i - 1].1).is_some_and(|name| !TEXT_AFTER.contains(&name));
+                let name = mentioned(word).filter(|_| names && !taken)?;
+                let node = DocNode::Mention {
+                    domain: self.domain.to_owned(),
+                    target: name.trim_start_matches("::").to_owned(),
+                    scope: None,
+                };
+                Some((start + name.len(), node, 1))
+            });
+            let Some((end, node, used)) = found else {
                 i += 1;
                 continue;
             };
@@ -956,6 +1173,11 @@ impl Builder<'_> {
             target: target.to_owned(),
             title,
         };
+        // Shown as written.
+        let untitled = |name: &str| {
+            let target = without_parameters(name);
+            reference(target, (target != name).then(|| name.to_owned()))
+        };
         match (command, argument) {
             (Some("ref"), Some(&(at, arg))) => {
                 let (name, _) = split_punct(arg);
@@ -974,9 +1196,7 @@ impl Builder<'_> {
                     let title = Some(title.trim().to_owned());
                     return Some((end, reference(without_parameters(name), title), used));
                 }
-                let target = without_parameters(name);
-                let title = (target != name).then(|| name.to_owned());
-                Some((end, reference(target, title), 2))
+                Some((end, untitled(name), 2))
             }
             (Some("link"), Some(&(at, target))) => {
                 // The text runs to `\endlink`, before another link.
@@ -989,10 +1209,14 @@ impl Builder<'_> {
                     return None;
                 }
                 let title: Vec<&str> = line[at + target.len()..close].split_whitespace().collect();
-                let title = (!title.is_empty()).then(|| title.join(" "));
+                let node = if title.is_empty() {
+                    untitled(target)
+                } else {
+                    reference(without_parameters(target), Some(title.join(" ")))
+                };
                 let end = close + "\\endlink".len();
                 let used = words[i..].iter().take_while(|(at, _)| *at < end).count();
-                Some((end, reference(target, title), used))
+                Some((end, node, used))
             }
             _ => {
                 let name = word.strip_prefix('#')?;
@@ -1005,19 +1229,18 @@ impl Builder<'_> {
                     Some((before, inside)) if !inside.contains(')') => before,
                     _ => name,
                 };
-                Some((start + 1 + name.len(), reference(name, None), 1))
+                // Its parameters say which overload to copy.
+                let copied =
+                    i > 0 && self::command(words[i - 1].1).is_some_and(|c| c.starts_with("copy"));
+                let node = if copied {
+                    reference(name, None)
+                } else {
+                    untitled(name)
+                };
+                Some((start + 1 + name.len(), node, 1))
             }
         }
     }
-}
-
-/// The name `name` without the parameters of an overload (`f(int)`).
-fn without_parameters(name: &str) -> &str {
-    if name.ends_with("()") || !name.ends_with(')') {
-        return name;
-    }
-    let from = name.find("operator()").map_or(0, |at| at + 10);
-    name[from..].find('(').map_or(name, |at| &name[..from + at])
 }
 
 /// A word without its trailing punctuation, and that punctuation.
@@ -1025,11 +1248,12 @@ fn split_punct(word: &str) -> (&str, &str) {
     let base = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     // `name()` keeps its parentheses; a closing one of a parenthesis
     // around it does not.
-    let mut end = base.len();
-    let count = |text: &str, c| text.matches(c).count();
-    while word[..end].ends_with(')') && count(&word[..end], ')') > count(&word[..end], '(') {
-        end -= 1;
-    }
+    let ends = base.len() - base.trim_end_matches(')').len();
+    let extra = base
+        .matches(')')
+        .count()
+        .saturating_sub(base.matches('(').count());
+    let end = base.len() - ends.min(extra);
     (&word[..end], &word[end..])
 }
 
@@ -1073,9 +1297,11 @@ pub(crate) fn comment_above(source: &str, line: u32) -> Option<(String, u32)> {
 }
 
 /// The file's documentation: the doc comment holding `@file` (or
-/// `\file`), without that line.
-pub(crate) fn file_comment(source: &str, internal: bool) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
+/// `\file`), without that line, and where that comment is.
+pub(crate) fn file_comment(source: &str, internal: bool) -> Option<(String, (usize, usize))> {
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
+    let lines: Vec<&str> = source.split('\n').collect();
     let at = lines
         .iter()
         .position(|l| is_file_line(l.trim_start().trim_start_matches(['/', '*', '!'])))?;
@@ -1100,14 +1326,10 @@ pub(crate) fn file_comment(source: &str, internal: bool) -> Option<String> {
             end += 1;
         }
     }
-    let block = lines.get(start..=end.min(lines.len().saturating_sub(1)))?;
-    let block = block.join("\n");
-    let mut lines: Vec<Line<'_>> = comments(&block).into_iter().flatten().collect();
-    lines.remove(lines.iter().position(|(_, l)| is_file_line(l))?);
-    let mut own = Own::default();
-    own.add(lines);
-    let text = dedent(&own.shown(internal));
-    (!text.is_empty()).then_some(text)
+    let end = end.min(lines.len() - 1);
+    let range = (starts[start], starts[end] + lines[end].len());
+    let text = Stripped::read(source.get(range.0..range.1)?, Of::File, internal).text;
+    (!text.is_empty()).then_some((text, range))
 }
 
 /// Whether `line`, without comment markers, is a `@file` command.
@@ -1115,78 +1337,62 @@ fn is_file_line(line: &str) -> bool {
     matches!(line.split_whitespace().next(), Some("@file" | "\\file"))
 }
 
-/// Where each line of `docs`, the doc comment of `name` after [`strip_own`],
-/// starts in the comment at `from..to` of `source`. Each line must be, in
-/// order, the stripped content of a comment line there; empty otherwise:
-/// the text isn't the source's.
-pub(crate) fn place(
-    source: &str,
-    (from, to): (usize, usize),
-    name: Option<&str>,
-    docs: &str,
-    internal: bool,
-) -> Vec<u32> {
-    let Some(region) = source.get(from..to) else {
-        return Vec::new();
-    };
-    let mut lines = Own::read(region, name).shown(internal).into_iter();
-    let mut out = Vec::new();
-    for want in docs.lines() {
-        let Some((at, line)) = lines.find(|(_, l)| l.trim() == want.trim()) else {
-            return Vec::new();
-        };
-        let Ok(offset) = u32::try_from(from + at + line.len() - line.trim_start().len()) else {
-            return Vec::new();
-        };
-        out.push(offset);
-    }
-    out
-}
-
-/// Where each run of `converted.docs` comes from in the comment of `name` at
-/// `range` of `source`, whose stripped text is `stripped`: a run taken
+/// Where each run of `converted.docs` comes from in the comment at `from..to`
+/// of `source`, that of `of`, whose stripped text is `stripped`: a run taken
 /// as it is maps byte for byte, and a token to the whole construct it
-/// replaced. Empty when the comment's lines cannot be found in `source`
-/// (see [`place`]).
+/// replaced. Empty when the text there is another.
 pub(crate) fn map(
     source: &str,
-    range: (usize, usize),
-    name: Option<&str>,
+    (from, to): (usize, usize),
+    of: Of<'_>,
     stripped: &str,
     internal: bool,
     converted: &Converted,
 ) -> Vec<DocSpan> {
-    let placed = place(source, range, name, stripped, internal);
-    if placed.is_empty() {
+    let Some(region) = source.get(from..to) else {
+        return Vec::new();
+    };
+    let found = Stripped::read(region, of, internal);
+    if found.text != stripped {
         return Vec::new();
     }
-    // Where each stripped line starts, in the stripped text and in the
-    // source (`place` finds where its content, without indentation, does).
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    for (line, &found) in stripped.split('\n').zip(&placed) {
-        let indent = line.len() - line.trim_start().len();
-        starts.push((at, (found as usize).saturating_sub(indent)));
-        at += line.len() + 1;
-    }
-    let to_source = |offset: usize| -> Option<u32> {
-        let line = stripped[..offset].matches('\n').count();
-        let (line_at, source_at) = *starts.get(line)?;
-        u32::try_from(source_at + offset - line_at).ok()
-    };
-    converted
-        .parts
-        .iter()
-        .filter_map(|part| {
-            Some(DocSpan {
-                text: [
-                    u32::try_from(part.docs[0]).ok()?,
-                    u32::try_from(part.docs[1]).ok()?,
-                ],
-                source: [to_source(part.stripped[0])?, to_source(part.stripped[1])?],
-            })
+    let span = |docs: [usize; 2], source: [usize; 2]| {
+        Some(DocSpan {
+            text: [u32::try_from(docs[0]).ok()?, u32::try_from(docs[1]).ok()?],
+            source: [
+                u32::try_from(from + source[0]).ok()?,
+                u32::try_from(from + source[1]).ok()?,
+            ],
         })
-        .collect()
+    };
+    let mut out = Vec::new();
+    for part in &converted.parts {
+        let [start, end] = part.stripped;
+        // The runs of the comment it is from: more than one if something in
+        // between is left out.
+        let first = found
+            .runs
+            .partition_point(|run| run.text + run.len <= start);
+        let runs = found.runs[first..]
+            .iter()
+            .take_while(|run| run.text < end)
+            .map(|run| {
+                let (a, b) = (start.max(run.text), end.min(run.text + run.len));
+                (a, [run.source + a - run.text, run.source + b - run.text])
+            });
+        if !part.token {
+            out.extend(runs.filter_map(|(a, source)| {
+                let docs = part.docs[0] + a - start;
+                span([docs, docs + source[1] - source[0]], source)
+            }));
+        } else {
+            let whole = runs
+                .map(|(_, source)| source)
+                .reduce(|first, last| [first[0], last[1]]);
+            out.extend(whole.and_then(|source| span(part.docs, source)));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1196,14 +1402,10 @@ mod tests {
     #[test]
     fn place_skips_the_comment_marker() {
         let source = "/**\n * Options:\n * * fast\n * * *\n */\n";
-        let found = place(
-            source,
-            (0, source.len()),
-            None,
-            "Options:\n* fast\n* *",
-            false,
-        );
-        assert_eq!(found, [7, 19, 29]);
+        let found = Stripped::read(source, Of::Item(None), false);
+        assert_eq!(found.text, "Options:\n* fast\n* *");
+        let at: Vec<usize> = found.runs.iter().map(|run| run.source).collect();
+        assert_eq!(at, [7, 19, 29]);
         assert_eq!(&source[19..25], "* fast");
         // A rule of stars: `find` would match the marker's `*` first.
         assert_eq!(&source[29..32], "* *");
@@ -1240,15 +1442,19 @@ mod tests {
             let stripped = strip(raw);
             assert_eq!(stripped, expected);
             // Every line is found where it is.
-            let source = format!("int a;\n{raw}\nint b;");
-            let placed = place(&source, (7, 7 + raw.len()), None, &stripped, false);
-            assert_eq!(placed.len(), stripped.lines().count(), "{raw}");
-            for (line, at) in stripped.lines().zip(placed) {
-                assert!(source[at as usize..].starts_with(line.trim_start()));
+            let found = Stripped::read(raw, Of::Item(None), false);
+            assert_eq!(found.text, stripped);
+            let lines = stripped.lines().filter(|l| !l.is_empty());
+            assert_eq!(found.runs.len(), lines.clone().count(), "{raw}");
+            for (line, run) in lines.zip(&found.runs) {
+                assert_eq!(&raw[run.source..run.source + run.len], line);
+                assert_eq!(&found.text[run.text..run.text + run.len], line);
             }
         }
         assert_eq!(
-            file_comment("/** @file\n   Sums:\n     x\n*/\nint y;\n", false).as_deref(),
+            file_comment("/** @file\n   Sums:\n     x\n*/\nint y;\n", false)
+                .map(|(text, _)| text)
+                .as_deref(),
             Some("Sums:\n  x")
         );
     }
@@ -1288,7 +1494,9 @@ mod tests {
         );
         assert_eq!(comment_above(source, 1), None);
         assert_eq!(
-            file_comment("/**\n * @file\n * The file.\n */\nint x;\n", false).as_deref(),
+            file_comment("/**\n * @file\n * The file.\n */\nint x;\n", false)
+                .map(|(text, _)| text)
+                .as_deref(),
             Some("The file.")
         );
     }
