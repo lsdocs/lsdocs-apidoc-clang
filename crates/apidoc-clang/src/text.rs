@@ -695,6 +695,10 @@ impl Stripped {
                 lines.remove(at);
                 let mut own = Own::default();
                 own.add(lines);
+                // Its comment only: what the header declares is shown.
+                if own.private && !internal {
+                    return Self::default();
+                }
                 own
             }
         };

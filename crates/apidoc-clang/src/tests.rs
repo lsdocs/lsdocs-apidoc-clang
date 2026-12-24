@@ -519,8 +519,8 @@ fn declares_the_c_and_cpp_vocabularies() {
     ]
     .iter()
     .flat_map(|(domain, common, more)| {
-        let mut names = vec![format!("{domain}:header"), format!("{domain}:auto-group")];
-        for construct in common.iter().chain(more.iter()) {
+        let mut names = vec![format!("{domain}:auto-group")];
+        for construct in ["header"].iter().chain(*common).chain(*more) {
             names.push(format!("{domain}:{construct}"));
             names.push(format!("{domain}:auto-{construct}"));
         }
@@ -598,6 +598,8 @@ fn declares_the_c_and_cpp_vocabularies() {
         "var"
     );
     assert!(Lang::C.vocabulary().scope_directive.is_none());
+    // `c:auto-header` places a header.
+    assert!(Lang::C.vocabulary().construct("header").unwrap().auto);
     // The plugin and its one index.
     let plugin = plugin();
     let setup = lsdocs_plugin_sdk::Setup::with_settings(InitializeParams::default(), json!({}));
@@ -1769,6 +1771,24 @@ fn internal_text_in_a_table_row() {
 }
 
 /// What a file's own comment says has a place too.
+#[test]
+fn private_file_comment() {
+    let dir = Headers::new(
+        "private-file",
+        &[(
+            "h.h",
+            "/** \\file\n * \\private\n * Hidden. */\nvoid f(void);\n",
+        )],
+    );
+    let docs = |private: bool| {
+        let found = dir.extract(json!({"paths": ["h.h"], "private": private}));
+        assert_eq!(find(&found.items, "f").name(), "f");
+        found.items[0].docs.clone()
+    };
+    assert_eq!(docs(false), None);
+    assert_eq!(docs(true).as_deref(), Some("Hidden."));
+}
+
 #[test]
 fn file_comments_are_placed() {
     for (name, file) in [

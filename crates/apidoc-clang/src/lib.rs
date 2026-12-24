@@ -84,7 +84,7 @@
 //!   if they name an item in scope. The first two also link to a section or
 //!   `\anchor` of the headers' comments. A code block without a language is
 //!   in the header's. A header's `@file` comment documents the
-//!   header. A C++ reference the `cpp` domain lacks falls back to `c`.
+//!   header, which `c:auto-header` and `cpp:auto-header` place. A C++ reference the `cpp` domain lacks falls back to `c`.
 //!   The text from `\internal` to `\endinternal`, or to the end of the
 //!   comment, is shown only with the setting `private`.
 //! - **Documentation from elsewhere:** a comment with `\fn`, `\var`,
@@ -101,7 +101,7 @@
 //! - **The `c` domain:** directives `c:header`, `c:function`,
 //!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
 //!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
-//!   `c:macro`, each but `c:header` with its `c:auto-<construct>`; roles
+//!   `c:macro`, each with its `c:auto-<construct>`; roles
 //!   `c:func`, `c:member`, `c:var`, `c:data`, `c:macro`, `c:struct`,
 //!   `c:union`, `c:enum`, `c:enumerator`, `c:type` and `c:obj`. C names
 //!   are global: there is no scope directive.
@@ -291,9 +291,7 @@ impl Language for Lang {
 fn vocabulary(lang: Lang) -> Vocabulary {
     let cpp = lang == Lang::Cpp;
     let mut constructs = vec![
-        Construct::new("header", ItemKind::Module, "header")
-            .scope(ScopeKind::Page)
-            .no_auto(),
+        Construct::new("header", ItemKind::Module, "header").scope(ScopeKind::Page),
         Construct::new("function", ItemKind::Function, "function"),
         Construct::new(
             "struct",
