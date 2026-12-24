@@ -1806,6 +1806,55 @@ fn looks_for_new_files() {
     assert_eq!(looked_for, ["inc", "inc/sub", "later"]);
 }
 
+/// Headers of the project that are included count, wherever they are, and
+/// those that are not there, or that would be found first: a macro or type
+/// of theirs may be in a signature. Those of the system do not.
+#[test]
+fn looks_for_included_headers() {
+    let headers = Headers::new(
+        "included",
+        &[
+            (
+                "inc/a.h",
+                "#include <stddef.h>\n#include <conf.h>\n#include <sys.h>\n#include \"gone.h\"\nint a(void);\n",
+            ),
+            ("conf/conf.h", "#include \"../more.h\"\n#define X 1\n"),
+            ("more.h", "#define Y 1\n"),
+            (
+                "own/sys.h",
+                "#pragma GCC system_header\n#include \"deep.h\"\n",
+            ),
+            ("own/deep.h", "#define Z 1\n"),
+        ],
+    );
+    let dir = |name: &str| headers.0.join(name).display().to_string();
+    let args = [format!("-I{}", dir("conf")), "-isystem".into(), dir("own")];
+    let settings = json!({"paths": ["inc"], "args": args});
+    let settings = super::extract::Settings::read(&settings).unwrap();
+    let found = super::extract::extract(&settings, &headers.0, &Run::detached()).unwrap();
+    assert_eq!(found.files, ["inc/a.h"]);
+    let mut looked_for = found.looked_for;
+    looked_for.sort();
+    assert_eq!(
+        looked_for,
+        [
+            "conf/conf.h",
+            "conf/gone.h",
+            // In place of the one in `own`.
+            "conf/sys.h",
+            "inc",
+            // In place of the one in `conf`.
+            "inc/conf.h",
+            "inc/gone.h",
+            "inc/sys.h",
+            "more.h",
+            "own/deep.h",
+            "own/gone.h",
+            "own/sys.h",
+        ]
+    );
+}
+
 /// A page for the header, whose own function is in no namespace, and for
 /// the namespace; C has a directory of its own.
 #[tokio::test]
