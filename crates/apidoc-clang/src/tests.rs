@@ -2353,3 +2353,33 @@ async fn generates_pages() {
         ]
     );
 }
+
+/// `\\image` finds its file from `image_root`, and copies it.
+#[tokio::test]
+async fn images_of_comments() {
+    let headers = Headers::new(
+        "images",
+        &[
+            (
+                "a.h",
+                "/** Runs.\n *\n * \\image html flow.png \"The flow\" width=40px\n \
+                 * \\image latex flow.eps\n *\n * Ends \\image{inline} html flow.png.\n */\n\
+                 void run(void);\n",
+            ),
+            ("art/flow.png", "png"),
+        ],
+    );
+    let run = build(
+        &headers.0,
+        json!({"paths": ["a.h"], "image_root": "art"}),
+        &[("a.md", "```{c:auto-function} run\n```\n")],
+    )
+    .await;
+    let text = format!("{:?}", run.documents[0].0.children);
+    assert!(text.contains("Figure"), "{text}");
+    assert!(text.contains("The flow"), "{text}");
+    assert_eq!(text.matches("_images/c/flow.").count(), 2, "{text}");
+    assert!(!text.contains("flow.eps"), "{text}");
+    assert_eq!(run.entries("files").len(), 1);
+    assert_eq!(run.entries("static-files").len(), 1);
+}
