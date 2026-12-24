@@ -35,7 +35,7 @@ struct Piece {
 
 /// Where `entity` is written. libclang's range starts in the definition of
 /// a macro that starts the declaration (`API int f(void)`).
-fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
+pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
     let range = entity.get_range()?;
     let start = range.get_start();
     let used = start.get_expansion_location();
@@ -1000,6 +1000,11 @@ impl Builder<'_> {
                     return None;
                 }
                 let (name, _) = split_punct(name);
+                // `#move(Vec, bool)`: its parameters are text after it.
+                let name = match name.split_once('(') {
+                    Some((before, inside)) if !inside.contains(')') => before,
+                    _ => name,
+                };
                 Some((start + 1 + name.len(), reference(name, None), 1))
             }
         }

@@ -143,8 +143,7 @@ its first paragraph and `\copydetails name` the rest.
 What is between `\cond` and `\endcond` is private, be it declarations or
 part of a comment: it is shown only with the setting `private`. The same
 goes for an item with `\private`, and for the text from `\internal` to
-`\endinternal`. An overload that is private is left out of the others'
-signatures.
+`\endinternal`. An overload can be private on its own.
 
 ## Known limitations
 
@@ -153,9 +152,8 @@ signatures.
   overridden in another file: those are reported without a place.
 - C++20 concepts are not documented (the `clang` crate knows libclang
   10's cursor kinds; newer ones are `NotImplemented`).
-- Overloads are one item: every signature, but the first documented
-  overload's comment only, also for `\copydoc f(char)`. A group tag
-  counts in any overload's.
+- Overloads are one item, with the signature and the comment of each: a
+  link goes to them all.
 - Template specializations are left out.
 - A header held by several entries is named by the outermost one, and
   only directories no other directory holds are include directories: a
@@ -178,8 +176,7 @@ signatures.
 
 ## TODO
 
-- [ ] C++20 concepts, specializations, per-overload comments, linked
-      types.
+- [ ] C++20 concepts, specializations, linked types.
 - [ ] Objective-C (and Objective-C++): libclang parses them too; an
       `objc` domain (classes, protocols, categories, methods by
       selector) would join `c` and `cpp` in the plugin.

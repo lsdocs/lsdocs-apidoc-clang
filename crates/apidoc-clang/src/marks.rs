@@ -4,6 +4,7 @@
 
 use lsdocs_apidoc::{Item, ItemKind};
 
+use crate::overloads::Written;
 use crate::text::{self, Code, command};
 
 /// The commands that name the item their comment is for.
@@ -49,6 +50,8 @@ pub(crate) struct Named {
     pub command: &'static str,
     /// The item's name, outermost first.
     pub path: Vec<String>,
+    /// The parameters it is named with, for a function.
+    pub parameters: Option<Written>,
     /// Where the comment is in the header.
     pub range: (usize, usize),
     /// Its line, from 1.
@@ -374,6 +377,7 @@ impl Marks {
                         marks.named.push(Named {
                             written: text.to_owned(),
                             command,
+                            parameters: path.last().and_then(|name| Written::read(text, name)),
                             path,
                             range: (from, to),
                             line,
