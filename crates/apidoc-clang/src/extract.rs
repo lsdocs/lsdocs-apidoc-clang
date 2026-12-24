@@ -1415,7 +1415,7 @@ impl Walker<'_> {
         if self.seen(entity) {
             return None;
         }
-        let sig = text::declaration(entity, Stop::Whole).map(|s| text::cut(&s));
+        let sig = text::declaration(entity, Stop::Whole);
         let mut item = self.item(entity, ItemKind::Other("concept".into()), full, sig);
         item.construct = Some("concept".to_owned());
         Some(item)
@@ -1614,21 +1614,22 @@ fn scoped_enum(entity: &Entity) -> Option<&'static str> {
     }
 }
 
-/// Whether `entity` is written `template <...> concept Name`.
+/// Whether `entity` declares a concept: `concept` is a keyword only that
+/// has, outside of braces (an `export` block may hold one).
 fn declares_concept(entity: &Entity) -> bool {
     let Some(range) = text::written(entity) else {
         return false;
     };
-    let tokens = range.tokenize();
-    let mut words = tokens
-        .iter()
-        .filter(|t| t.get_kind() != clang::token::TokenKind::Comment)
-        .map(|t| t.get_spelling());
-    if words.next().as_deref() != Some("template") {
-        return false;
-    }
-    // `concept` is a keyword: only a concept's declaration has it.
-    words.any(|word| word == "concept")
+    let mut braces = 0;
+    range.tokenize().iter().any(|token| {
+        let word = token.get_spelling();
+        match word.as_str() {
+            "{" => braces += 1,
+            "}" => braces -= 1,
+            _ => {}
+        }
+        braces == 0 && word == "concept"
+    })
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or

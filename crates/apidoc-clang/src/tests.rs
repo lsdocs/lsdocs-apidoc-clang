@@ -1114,6 +1114,22 @@ fn concepts() {
         "template <class T, int N = (1 > 2)>\nconcept Small = (sizeof(T) < N)"
     );
     assert_eq!(small.docs.as_deref(), Some("Small."));
+    // The name and what it says are not cut, and a macro may write the head.
+    let dir = Headers::new(
+        "concepts-long",
+        &[(
+            "h.hpp",
+            "#define TPL(T) template <class T>\nTPL(T) concept Head = true;\n\
+             template <typename Iterator, typename Sentinel, typename Difference>\n\
+             concept Long = (sizeof(Iterator) + sizeof(Sentinel) + sizeof(Difference) > 100000);\n",
+        )],
+    );
+    let long = dir.extract(json!({"paths": ["h.hpp"]}));
+    assert_eq!(
+        text(find(&long.items, "Head")),
+        "TPL(T) concept Head = true"
+    );
+    assert!(text(find(&long.items, "Long")).ends_with("sizeof(Difference) > 100000)"));
     assert_eq!(
         find(&found.items, "Later").docs.as_deref(),
         Some("From below.")
