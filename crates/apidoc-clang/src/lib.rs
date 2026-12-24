@@ -113,7 +113,7 @@
 //! Settings: `paths` (required), `args` (compiler arguments for every
 //! header), `c_args` and `cpp_args` (for one language's), `extensions`,
 //! and those of the framework (`private`, `doc_format`, `doc_style`,
-//! `groups`, and `primary`, which names `c` or `cpp`).
+//! `groups`, `auto_directive_defaults`, and `primary`, which names `c` or `cpp`).
 
 mod extract;
 mod marks;
