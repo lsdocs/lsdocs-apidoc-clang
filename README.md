@@ -102,18 +102,23 @@ paths = ["include"]
 root = "api"             # required: the directory of the pages
 split = "class"          # a page per module (default), class or item
 markup = "md"            # of the built-in templates, or "rst"
-templates = "templates"  # a directory of your own Jinja templates
-exclude = ["geo::detail::**"]
+# templates = "templates"  # a directory of your own Jinja templates
+exclude = ["geo::io"]
 ```
 
 C and C++ each have a directory. A header has a page for what is in no
 namespace (`api/c/geo/vec.h/index`), and a namespace has one for what every
 header puts in it (`api/cpp/geo/index`); with `split = "class"` the class
-`geo::Circle` is on `api/cpp/geo/Circle`. A template places items
-with the auto directives: `{{ auto(item) }}`. A page you write at the path
-of a generated one takes its place, and links to an item go to the written
-page that places it. Excluding a header leaves its namespaces: exclude
-them by their names.
+`geo::Circle` is on `api/cpp/geo/Circle`.
+
+A template places items with the auto directives, `{{ auto(item) }}`; yours
+are files named for what a page is about, such as `module.md.jinja`,
+`class.md.jinja` or `item.md.jinja`. A pattern in `exclude` that fits a
+module leaves out the pages below it too.
+
+A page you write at the path of a generated one takes its place, and links
+to an item go to the written page that places it. Excluding a header leaves
+its namespaces: exclude them by their names.
 
 ## Documentation from elsewhere
 
