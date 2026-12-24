@@ -66,7 +66,7 @@
 //! - **What is documented:** what each header declares itself:
 //!   namespaces, classes, structs and unions with their members (fields,
 //!   methods, constructors, nested types), enums and their enumerators,
-//!   functions and function templates, variables and constants, type
+//!   functions and function templates, concepts, variables and constants, type
 //!   aliases and typedefs (a typedef of an anonymous struct is that
 //!   struct), and macros (include guards aside). Private and protected
 //!   members are private or protected; so are `detail` namespaces and

@@ -1081,6 +1081,46 @@ fn inherited_mentions_are_seen_from_the_base() {
     );
 }
 
+/// The cursor of a concept has no kind in libclang 10's API.
+#[test]
+fn concepts() {
+    let dir = Headers::new(
+        "concepts",
+        &[(
+            "h.hpp",
+            "namespace geo {\n/** Has an area.\n * \\tparam T  The shape. */\ntemplate <typename T>\nconcept Shape = requires(const T &t) {\n  t.area();\n};\n\
+             /// Small.\ntemplate <class T, int N = (1 > 2)> concept Small = (sizeof(T) < N);\n}\n\
+             /** Draws. See Shape. */\ntemplate <geo::Shape S> void draw(const S &s);\n\
+             template <class T> concept Later = true;\nnamespace detail { template <class T> concept In = true; }\n\
+             /** \\concept Later\n * From below. */\n\
+             static_assert(true);\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["h.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let shape = find(&found.items, "geo::Shape");
+    assert_eq!(shape.kind, ItemKind::Other("concept".into()));
+    assert_eq!(shape.construct.as_deref(), Some("concept"));
+    let text = |item: &Item| item.signature.clone().unwrap().text.unwrap();
+    assert_eq!(
+        text(shape),
+        "template <typename T>\nconcept Shape = requires(const T &t) { ... }"
+    );
+    assert!(shape.docs.as_deref().unwrap().starts_with("Has an area."));
+    assert_eq!(shape.location.as_ref().unwrap().line, Some(5));
+    let small = find(&found.items, "geo::Small");
+    assert_eq!(
+        text(small),
+        "template <class T, int N = (1 > 2)>\nconcept Small = (sizeof(T) < N)"
+    );
+    assert_eq!(small.docs.as_deref(), Some("Small."));
+    assert_eq!(
+        find(&found.items, "Later").docs.as_deref(),
+        Some("From below.")
+    );
+    assert!(find(&found.items, "draw").docs.is_some());
+}
+
 /// References in parentheses, and to a label.
 #[test]
 fn references_in_parentheses() {

@@ -119,12 +119,17 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
     if pieces.is_empty() {
         return None;
     }
-    // A template head ends at the `>` closing its `<`.
+    // A template head ends at the `>` closing its `<`; one in brackets
+    // compares.
     let mut head_end = None;
     if pieces[0].text == "template" {
         let mut angles = 0i32;
+        let mut brackets = 0i32;
         for (j, piece) in pieces.iter().enumerate().skip(1) {
             match piece.text.as_str() {
+                "(" | "[" | "{" => brackets += 1,
+                ")" | "]" | "}" => brackets -= 1,
+                _ if brackets > 0 => {}
                 "<" => angles += 1,
                 ">" => angles -= 1,
                 ">>" => angles -= 2,

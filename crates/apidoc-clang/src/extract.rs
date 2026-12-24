@@ -1184,6 +1184,13 @@ impl Walker<'_> {
                         push(&mut out, item);
                     }
                 }
+                // Kinds the crate does not name; older versions of libclang
+                // name no kind for a concept.
+                EntityKind::NotImplemented | EntityKind::UnexposedDecl => {
+                    if let Some(item) = self.concept(&child, path) {
+                        push(&mut out, item);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1398,6 +1405,22 @@ impl Walker<'_> {
         Some(item)
     }
 
+    /// A concept, if `entity` is one.
+    fn concept(&mut self, entity: &Entity, path: &[String]) -> Option<Item> {
+        if !declares_concept(entity) {
+            return None;
+        }
+        let mut full = path.to_vec();
+        full.push(entity.get_name()?);
+        if self.seen(entity) {
+            return None;
+        }
+        let sig = text::declaration(entity, Stop::Whole).map(|s| text::cut(&s));
+        let mut item = self.item(entity, ItemKind::Other("concept".into()), full, sig);
+        item.construct = Some("concept".to_owned());
+        Some(item)
+    }
+
     /// A typedef or alias; a typedef of an anonymous record or enum is
     /// that record or enum, named after the typedef.
     fn alias(&mut self, entity: &Entity, path: &[String]) -> Option<Item> {
@@ -1589,6 +1612,23 @@ fn scoped_enum(entity: &Entity) -> Option<&'static str> {
         Some("struct") => Some("enum-struct"),
         _ => None,
     }
+}
+
+/// Whether `entity` is written `template <...> concept Name`.
+fn declares_concept(entity: &Entity) -> bool {
+    let Some(range) = text::written(entity) else {
+        return false;
+    };
+    let tokens = range.tokenize();
+    let mut words = tokens
+        .iter()
+        .filter(|t| t.get_kind() != clang::token::TokenKind::Comment)
+        .map(|t| t.get_spelling());
+    if words.next().as_deref() != Some("template") {
+        return false;
+    }
+    // `concept` is a keyword: only a concept's declaration has it.
+    words.any(|word| word == "concept")
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
