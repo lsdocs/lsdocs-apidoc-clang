@@ -1184,6 +1184,13 @@ impl Walker<'_> {
                         push(&mut out, item);
                     }
                 }
+                // Kinds the crate does not name; older versions of libclang
+                // name no kind for a concept.
+                EntityKind::NotImplemented | EntityKind::UnexposedDecl => {
+                    if let Some(item) = self.concept(&child, path) {
+                        push(&mut out, item);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1398,6 +1405,22 @@ impl Walker<'_> {
         Some(item)
     }
 
+    /// A concept, if `entity` is one.
+    fn concept(&mut self, entity: &Entity, path: &[String]) -> Option<Item> {
+        if !declares_concept(entity) {
+            return None;
+        }
+        let mut full = path.to_vec();
+        full.push(entity.get_name()?);
+        if self.seen(entity) {
+            return None;
+        }
+        let sig = text::declaration(entity, Stop::Whole);
+        let mut item = self.item(entity, ItemKind::Other("concept".into()), full, sig);
+        item.construct = Some("concept".to_owned());
+        Some(item)
+    }
+
     /// A typedef or alias; a typedef of an anonymous record or enum is
     /// that record or enum, named after the typedef.
     fn alias(&mut self, entity: &Entity, path: &[String]) -> Option<Item> {
@@ -1589,6 +1612,24 @@ fn scoped_enum(entity: &Entity) -> Option<&'static str> {
         Some("struct") => Some("enum-struct"),
         _ => None,
     }
+}
+
+/// Whether `entity` declares a concept: `concept` is a keyword only that
+/// has, outside of braces (an `export` block may hold one).
+fn declares_concept(entity: &Entity) -> bool {
+    let Some(range) = text::written(entity) else {
+        return false;
+    };
+    let mut braces = 0;
+    range.tokenize().iter().any(|token| {
+        let word = token.get_spelling();
+        match word.as_str() {
+            "{" => braces += 1,
+            "}" => braces -= 1,
+            _ => {}
+        }
+        braces == 0 && word == "concept"
+    })
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or

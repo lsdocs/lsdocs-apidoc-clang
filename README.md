@@ -161,8 +161,6 @@ goes for an item with `\private`, and for the text from `\internal` to
 - Problems lsdocs finds in doc comments point into the header, except
   in a comment inherited from a method overridden in another file: those
   are reported without a place.
-- C++20 concepts are not documented (the `clang` crate knows libclang
-  10's cursor kinds; newer ones are `NotImplemented`).
 - Overloads are one item, with the signature and the comment of each: a
   link goes to them all.
 - Template specializations are left out.
@@ -190,7 +188,7 @@ goes for an item with `\private`, and for the text from `\internal` to
 
 ## TODO
 
-- [ ] C++20 concepts, specializations, linked types.
+- [ ] Specializations, linked types.
 - [ ] Objective-C (and Objective-C++): libclang parses them too; an
       `objc` domain (classes, protocols, categories, methods by
       selector) would join `c` and `cpp` in the plugin.
