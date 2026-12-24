@@ -519,8 +519,8 @@ fn declares_the_c_and_cpp_vocabularies() {
     ]
     .iter()
     .flat_map(|(domain, common, more)| {
-        let mut names = vec![format!("{domain}:header"), format!("{domain}:auto-group")];
-        for construct in common.iter().chain(more.iter()) {
+        let mut names = vec![format!("{domain}:auto-group")];
+        for construct in ["header"].iter().chain(*common).chain(*more) {
             names.push(format!("{domain}:{construct}"));
             names.push(format!("{domain}:auto-{construct}"));
         }
@@ -598,6 +598,8 @@ fn declares_the_c_and_cpp_vocabularies() {
         "var"
     );
     assert!(Lang::C.vocabulary().scope_directive.is_none());
+    // `c:auto-header` places a header.
+    assert!(Lang::C.vocabulary().construct("header").unwrap().auto);
     // The plugin and its one index.
     let plugin = plugin();
     let setup = lsdocs_plugin_sdk::Setup::with_settings(InitializeParams::default(), json!({}));

@@ -131,6 +131,28 @@ In text, `name()`, `::name` and `a::b` link to the item of that name in the
 scope of the comment or one around it, and stay text if there is none. In
 inline code (`` `name()` ``) they always stay text.
 
+## A header's own comment
+
+The comment with `\file` documents the header:
+
+```c
+/** \file
+ * Vectors, and how to add them.
+ */
+```
+
+It is on the header's generated page. On a page of your own,
+`c:auto-header` places the header by the name it is included by, with what
+it declares, or without that if it has `:no-members:`:
+
+```markdown
+:::{c:auto-header} geo/vec.h
+:no-members:
+:::
+```
+
+`c:obj` and `\ref` link to it by that name.
+
 ## Documentation from elsewhere
 
 A comment that names an item documents that item, wherever it is in the
@@ -170,15 +192,12 @@ goes for an item with `\private`, and for the text from `\internal` to
   nothing else.
 - `\ref` finds the sections and anchors of the headers' comments, not
   those of pages. `\image` is shown as text.
-- A header's own `\file` comment is not shown on its generated page.
 - Doxygen's markup (`\c`, `\code`, `\section`) is read by parser-myst alone: with
   another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`
   (or the defaults) maps are documented: files with no extension cannot
   be, and an entry's `language` does not add unmapped ones (list such a
   file on its own, with a `language`).
-- A reference to a header by its name (`` {c:obj}`point.h` ``) is not
-  resolved by the plugin: its index splits names at `.`.
 - A conversion function (`operator bool`) has no auto directive: its
   name holds a space, which a directive's argument cannot.
 - Types in signatures are text, not links.
