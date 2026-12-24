@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
+use clang::source::File;
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
     DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
@@ -467,7 +468,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             }
         }
         let dirs = search_dirs(&settings.arguments(lang, &include_dirs), root);
-        included.extend(includes(&tu, &dirs));
+        included.extend(includes(&tu, &dirs, root));
         let inactive: Vec<(usize, usize)> = conditional
             .then(|| tu.get_file(&header.full))
             .flatten()
@@ -588,29 +589,32 @@ fn search_dirs(arguments: &[String], root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The headers `tu` includes, directly or not, but for the system's; for one
-/// that is not there, where it would be, `dirs` being searched.
-fn includes(tu: &TranslationUnit, dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// The headers `tu` includes, directly or not, but for the system's outside
+/// the project at `root`, and those that would be found in place of one or
+/// are not there, `dirs` being searched.
+fn includes(tu: &TranslationUnit, dirs: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let root = plain(root);
+    let foreign = |file: &File| {
+        file.get_offset_location(0).is_in_system_header()
+            && !plain(&file.get_path()).starts_with(&root)
+    };
     let mut out = Vec::new();
     let directives = tu.get_entity().get_children().into_iter();
     for directive in directives.filter(|e| e.get_kind() == EntityKind::InclusionDirective) {
-        if directive.is_in_system_header() {
-            continue;
-        }
-        if let Some(file) = directive.get_file() {
-            if !file.get_offset_location(0).is_in_system_header() {
-                out.push(plain(&file.get_path()));
-            }
-            continue;
-        }
         let from = directive
             .get_location()
-            .and_then(|l| l.get_file_location().file)
-            .and_then(|f| f.get_path().parent().map(Path::to_owned));
-        if let Some(name) = directive.get_name() {
-            let dirs = from.iter().chain(dirs);
-            out.extend(dirs.map(|dir| plain(&dir.join(&name))));
+            .and_then(|l| l.get_file_location().file);
+        let file = directive.get_file();
+        if from.is_some_and(|f| foreign(&f)) || file.is_some_and(|f| foreign(&f)) {
+            continue;
         }
+        let file = file.map(|f| plain(&f.get_path()));
+        if let Some(name) = directive.get_name() {
+            let from = from.and_then(|f| f.get_path().parent().map(Path::to_owned));
+            let places = from.iter().chain(dirs).map(|dir| plain(&dir.join(&name)));
+            out.extend(places.take_while(|place| Some(place) != file.as_ref()));
+        }
+        out.extend(file);
     }
     out
 }
