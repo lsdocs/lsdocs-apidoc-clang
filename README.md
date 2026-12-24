@@ -155,6 +155,22 @@ The name is the one it is included by, or, for an entry of `paths` with a
 `module`, that module's. `c:obj` and `\ref` link to the header by it, unless
 it is also that of a member (`h` of `struct rect`, and `rect.h`).
 
+## Images
+
+`image_root` is the directory of the images the comments name by a relative
+path, itself relative to the project or absolute:
+
+```toml
+paths = ["include"]
+image_root = "docs/images"
+```
+
+`\image html flow.png "The flow" width=400px` on a line of its own is a
+figure with a caption, and `\image{inline} html icon.png` an image in the
+sentence. Those for other formats (`latex`, `rtf`) are left out. An absolute
+path needs no `image_root`. Images from outside the docs are copied to the
+output.
+
 ## Documentation from elsewhere
 
 A comment that names an item documents that item, wherever it is in the
@@ -193,7 +209,7 @@ goes for an item with `\private`, and for the text from `\internal` to
   nested entry sets its `language`, `doc_format` and `doc_style` and
   nothing else.
 - `\ref` finds the sections and anchors of the headers' comments, not
-  those of pages. `\image` is shown as text.
+  those of pages.
 - Doxygen's markup (`\c`, `\code`, `\section`) is read by parser-myst alone: with
   another Markdown parser, or `doc_format = "rst"`, it is shown as text.
 - In a directory of `paths`, only files whose extension `extensions`
