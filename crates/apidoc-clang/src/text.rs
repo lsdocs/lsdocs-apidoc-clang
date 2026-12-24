@@ -684,9 +684,10 @@ impl Stripped {
             Of::Item(name) => Own::read(raw, name),
             Of::File => {
                 let mut lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
-                if let Some(at) = lines.iter().position(|(_, l)| is_file_line(l)) {
-                    lines.remove(at);
-                }
+                let Some(at) = lines.iter().position(|(_, l)| is_file_line(l)) else {
+                    return Self::default();
+                };
+                lines.remove(at);
                 let mut own = Own::default();
                 own.add(lines);
                 own
@@ -819,7 +820,15 @@ fn labels(line: &str) -> Vec<String> {
     let mut rest = line;
     while let Some(at) = find_command(rest, "anchor") {
         rest = &rest[at + "\\anchor".len()..];
-        out.extend(label(rest));
+        // As the parser reads it.
+        out.extend(label(rest).map(|name| {
+            let name = name.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if name.ends_with("()") {
+                name.to_owned()
+            } else {
+                name.trim_end_matches(')').to_owned()
+            }
+        }));
     }
     out
 }
@@ -841,7 +850,7 @@ fn lists_names(line: &str) -> bool {
 
 /// The commands the next word is text after. Others take it: a name, or a
 /// word to style.
-const TEXT_AFTER: [&str; 32] = [
+const TEXT_AFTER: [&str; 36] = [
     "arg",
     "attention",
     "author",
@@ -853,11 +862,15 @@ const TEXT_AFTER: [&str; 32] = [
     "deprecated",
     "details",
     "endcode",
+    "endinternal",
     "endlink",
     "endverbatim",
+    // The end of `\f$x\f$`.
+    "f",
     "internal",
     "invariant",
     "li",
+    "n",
     "note",
     "par",
     "post",
@@ -867,6 +880,7 @@ const TEXT_AFTER: [&str; 32] = [
     "result",
     "return",
     "returns",
+    "sa",
     "see",
     "short",
     "since",
@@ -1126,6 +1140,7 @@ impl Builder<'_> {
                 let node = DocNode::Mention {
                     domain: self.domain.to_owned(),
                     target: name.trim_start_matches("::").to_owned(),
+                    scope: None,
                 };
                 Some((start + name.len(), node, 1))
             });
@@ -1233,11 +1248,12 @@ fn split_punct(word: &str) -> (&str, &str) {
     let base = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     // `name()` keeps its parentheses; a closing one of a parenthesis
     // around it does not.
-    let mut end = base.len();
-    let count = |text: &str, c| text.matches(c).count();
-    while word[..end].ends_with(')') && count(&word[..end], ')') > count(&word[..end], '(') {
-        end -= 1;
-    }
+    let ends = base.len() - base.trim_end_matches(')').len();
+    let extra = base
+        .matches(')')
+        .count()
+        .saturating_sub(base.matches('(').count());
+    let end = base.len() - ends.min(extra);
     (&word[..end], &word[end..])
 }
 

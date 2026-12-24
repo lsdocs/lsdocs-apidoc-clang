@@ -1013,6 +1013,13 @@ fn names_are_mentions() {
         ("\\return add() or 0", "\\return $ or 0", &["add()"]),
         ("\\param x sub() of it", "\\param x $ of it", &["sub()"]),
         ("\\see add() for more", "\\see $ for more", &["add()"]),
+        ("\\sa add() for more", "\\sa $ for more", &["add()"]),
+        (
+            "One\\n add() or \\n sub()",
+            "One\\n $ or \\n $",
+            &["add()", "sub()"],
+        ),
+        ("\\f$x\\f$ add()", "\\f$x\\f$ $", &["add()"]),
         // Names the framework reads, or the parser.
         ("\\see add(), ns::sub()", "\\see add(), ns::sub()", &[]),
         ("\\sa add()", "\\sa add()", &[]),
@@ -1037,7 +1044,7 @@ fn names_are_mentions() {
         let mut found = Vec::new();
         for (i, node) in converted.nodes.iter().enumerate() {
             docs = docs.replace(&placeholder(i), "$");
-            let DocNode::Mention { domain, target } = &node.node else {
+            let DocNode::Mention { domain, target, .. } = &node.node else {
                 panic!("{node:?}");
             };
             assert_eq!(domain, "c");
@@ -1047,6 +1054,31 @@ fn names_are_mentions() {
         assert_eq!(docs, rest);
         assert_eq!(found, expected, "{text}");
     }
+}
+
+/// An override with no comment has its base's, read where that is.
+#[test]
+fn inherited_mentions_are_seen_from_the_base() {
+    let dir = Headers::new(
+        "inherited-mentions",
+        &[(
+            "h.hpp",
+            "struct B {\n  /** Unlike stop(). */\n  virtual void run();\n  void stop();\n};\nstruct D : B {\n  void run() override;\n};\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["h.hpp"]}));
+    let scope = |name: &str| match &find(&found.items, name).docs_nodes[0].node {
+        DocNode::Mention { target, scope, .. } => {
+            assert_eq!(target, "stop()");
+            scope.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(scope("B::run"), None);
+    assert_eq!(
+        scope("D::run"),
+        Some(vec!["B".to_owned(), "run".to_owned()])
+    );
 }
 
 /// References in parentheses, and to a label.
@@ -1090,7 +1122,7 @@ fn references_to_labels() {
             ),
             (
                 "b.h",
-                "/** @file\n * \\subsection how How it works\n * An \\anchor here anchor. */\n/** \\section f F\n * \\code\n * \\anchor g\n * \\endcode */\nvoid g(void);\n",
+                "/** @file\n * \\subsection how How it works\n * An \\anchor here, an anchor. */\n/** \\section f F\n * \\code\n * \\anchor g\n * \\endcode */\nvoid g(void);\n",
             ),
         ],
     );

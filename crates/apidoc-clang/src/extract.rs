@@ -1354,12 +1354,18 @@ impl Walker<'_> {
         }
         // An override says what it overrides, unless it says more.
         if item.docs.is_none()
-            && let Some(doc) = entity
+            && let Some((mut doc, base)) = entity
                 .get_overridden_methods()
                 .into_iter()
                 .flatten()
-                .find_map(|m| self.comment(&m))
+                .find_map(|m| Some((self.comment(&m)?, m)))
         {
+            let path = path_of(&base);
+            for recorded in &mut doc.nodes {
+                if let DocNode::Mention { scope, .. } = &mut recorded.node {
+                    *scope = Some(path.clone());
+                }
+            }
             doc.set(&mut item);
         }
         Some(item)
@@ -1501,6 +1507,21 @@ fn in_header(entity: &Entity) -> bool {
         .get_location()
         .is_some_and(|name| name.is_in_main_file())
         || entity.is_in_main_file()
+}
+
+/// The names of what `entity` is in, and its own.
+fn path_of(entity: &Entity) -> Vec<String> {
+    let mut path = Vec::from_iter(entity.get_name());
+    let mut around = entity.get_semantic_parent();
+    while let Some(parent) = around {
+        around = parent.get_semantic_parent();
+        // The outermost is the file.
+        if around.is_some() {
+            path.extend(parent.get_name());
+        }
+    }
+    path.reverse();
+    path
 }
 
 /// Whether `entity`'s comment makes it private.
