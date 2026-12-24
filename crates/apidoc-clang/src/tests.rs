@@ -21,7 +21,15 @@ fn root() -> PathBuf {
 }
 
 fn extract(options: Value) -> Extracted {
-    Clang.extract(&options, &root(), &Run::detached()).unwrap()
+    headers_of(&options, &root())
+}
+
+/// What is extracted in `root`; of the files, only headers, not the
+/// directories they were looked for in.
+fn headers_of(options: &Value, root: &Path) -> Extracted {
+    let mut found = Clang.extract(options, root, &Run::detached()).unwrap();
+    found.files.retain(|file| !root.join(file).is_dir());
+    found
 }
 
 /// The item named `path` (`::`-separated, header excluded).
@@ -53,7 +61,7 @@ impl Headers {
     }
 
     fn extract(&self, options: Value) -> Extracted {
-        Clang.extract(&options, &self.0, &Run::detached()).unwrap()
+        headers_of(&options, &self.0)
     }
 }
 
@@ -1781,4 +1789,59 @@ fn declarations_that_start_with_a_macro() {
         }
         assert!(!found.items[0].walk().iter().any(|i| i.name() == "four"));
     }
+}
+
+/// What a new header would change.
+#[test]
+fn looks_for_new_files() {
+    let headers = Headers::new(
+        "looks",
+        &[("inc/a.h", "int a(void);\n"), ("inc/sub/b.txt", "")],
+    );
+    let settings = super::extract::Settings::read(&json!({"paths": ["inc", "later"]})).unwrap();
+    let found = super::extract::extract(&settings, &headers.0, &Run::detached()).unwrap();
+    assert_eq!(found.files, ["inc/a.h"]);
+    let mut looked_for = found.looked_for;
+    looked_for.sort();
+    assert_eq!(looked_for, ["inc", "inc/sub", "later"]);
+}
+
+/// A page for the header, whose own function is in no namespace, and for
+/// the namespace; C has a directory of its own.
+#[tokio::test]
+async fn generates_pages() {
+    let headers = Headers::new(
+        "pages",
+        &[
+            (
+                "inc/geo/a.hpp",
+                "/// Free.\nvoid f();\n/// Placed.\nvoid* operator new(decltype(sizeof 0), int);\nnamespace geo {\n/// A point.\nstruct Point {};\n}\n",
+            ),
+            ("inc/geo/v.h", "/// Adds.\nint add(int a);\n"),
+        ],
+    );
+    let settings = json!({"paths": ["inc"], "pages": {"root": "api", "split": "class"}});
+    let out = build(&headers.0, settings, &[]).await;
+    assert!(
+        out.project_diagnostics.is_empty(),
+        "{:?}",
+        out.project_diagnostics
+    );
+    let mut sources: Vec<&str> = Vec::new();
+    for (doc, diagnostics) in &out.documents {
+        assert!(diagnostics.is_empty(), "{}: {diagnostics:?}", doc.source);
+        sources.push(&doc.source);
+    }
+    assert_eq!(
+        sources,
+        [
+            "api/index.md",
+            "api/c/index.md",
+            "api/c/geo/v.h/index.md",
+            "api/cpp/index.md",
+            "api/cpp/geo/a.hpp/index.md",
+            "api/cpp/geo/index.md",
+            "api/cpp/geo/Point.md",
+        ]
+    );
 }

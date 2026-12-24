@@ -217,6 +217,9 @@ fn extension(path: &Path) -> &str {
 pub(crate) struct Found {
     pub items: Vec<Item>,
     pub files: Vec<String>,
+    /// The directories walked, and what is not there yet: a change to one
+    /// is a reason to extract again.
+    pub looked_for: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -333,6 +336,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 module: entry.module(),
             });
         } else {
+            found.looked_for.push(entry.path().to_owned());
             found.diagnostics.push(problem(format!(
                 "{}: no such file or directory",
                 entry.path()
@@ -352,8 +356,15 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     for place in &places {
         if place.dir {
             let mut files = Vec::new();
-            walk(&place.full, "", &mut files);
+            let mut dirs = Vec::new();
+            walk(&place.full, "", &mut files, &mut dirs);
             files.sort();
+            for rel in dirs {
+                let shown = format!("{}/{rel}", place.shown_path());
+                found
+                    .looked_for
+                    .push(shown.trim_end_matches('/').to_owned());
+            }
             for rel in files {
                 let full = place.full.join(&rel);
                 // Only files whose extension maps to a language are
@@ -762,8 +773,10 @@ fn merge(items: &mut Vec<Item>, mut item: Item, internal: bool) {
 
 /// Collects the files below `dir` (as paths in it), dotfiles aside, and
 /// files with no extension (`README`, `Makefile`); which of them are
-/// headers is the caller's to say, by extension.
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+/// headers is the caller's to say, by extension. In `dirs` are the
+/// directories, `dir` too.
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>, dirs: &mut Vec<String>) {
+    dirs.push(prefix.to_owned());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -779,7 +792,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
         };
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, &rel, out);
+            walk(&path, &rel, out, dirs);
         } else if name.contains('.') {
             out.push(rel);
         }
