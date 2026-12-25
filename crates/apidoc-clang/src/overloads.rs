@@ -69,10 +69,9 @@ fn type_of(parameter: &Entity, name: &str) -> String {
     }
     // A macro before it (`_In_ int`) is none of it, but the macro may be
     // the type (`UINT const`).
-    let from_macro = parameter.get_range().is_some_and(|r| {
-        let start = r.get_start();
-        start.get_spelling_location() != start.get_expansion_location()
-    });
+    let from_macro = parameter
+        .get_range()
+        .is_some_and(|r| text::in_macro(&r.get_start()));
     let is_word = |w: &String| w.starts_with(|c: char| c.is_alphabetic() || c == '_');
     let names = |w: &String| is_word(w) && w != "const" && w != "volatile";
     if from_macro {

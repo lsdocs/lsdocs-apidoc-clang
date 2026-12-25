@@ -30,6 +30,54 @@ jobs:
     permissions:
       contents: read
 
+  # The oldest libclang the plugin works with, and the newest.
+  libclang:
+    name: libclang ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # It needs libtinfo5, which later releases of Ubuntu do not have.
+          - version: "10"
+            os: ubuntu-22.04
+          - version: "22"
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: lsdocs/.github/.github/setup-repo@main
+        with:
+          mise-install-args: cargo:nur
+      # Ubuntu no longer has it. The package for Python has the library
+      # without clang's own headers (stddef.h), which 11 has as well.
+      - name: Install libclang 10
+        if: matrix.version == '10'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5 libclang-common-11-dev
+          pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP" libclang==10.0.1.0
+          unzip -q "$RUNNER_TEMP"/libclang-*.whl -d "$RUNNER_TEMP/libclang"
+          library=$(find "$RUNNER_TEMP/libclang" -name libclang.so)
+          # It looks for the headers from the current directory, so they are
+          # named here. Those the tests include are enough.
+          mkdir "$RUNNER_TEMP/headers"
+          cp /usr/lib/llvm-11/lib/clang/*/include/*stddef*.h "$RUNNER_TEMP/headers"
+          {
+            echo "LIBCLANG_PATH=${library:?not in the package}"
+            echo "C_INCLUDE_PATH=$RUNNER_TEMP/headers"
+            echo "CPLUS_INCLUDE_PATH=$RUNNER_TEMP/headers"
+          } >> "$GITHUB_ENV"
+      - name: Install libclang ${{ matrix.version }}
+        if: matrix.version != '10'
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "libclang1-$VERSION"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-$VERSION/lib" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked --no-fail-fast
+
   # Each crate on its own rust-version (nur msrv installs the toolchains).
   msrv:
     uses: lsdocs/.github/.github/workflows/msrv.yml@main

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
 use clang::source::File;
+use clang::token::TokenKind;
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
     DocNode, DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
@@ -1082,17 +1083,27 @@ impl Walker<'_> {
     fn members(&mut self, parent: &Entity, path: &[String], in_record: bool) -> Vec<Item> {
         let mut out: Vec<Item> = Vec::new();
         for child in parent.get_children() {
-            if !in_header(&child) {
+            let kind = match child.get_kind() {
+                // Older versions of libclang name no kind for `extern "C"`.
+                EntityKind::UnexposedDecl if child.get_name().is_none() => EntityKind::LinkageSpec,
+                kind => kind,
+            };
+            // A macro (`__BEGIN_DECLS`) or another file may open a linkage
+            // block that holds declarations of this one.
+            if kind != EntityKind::LinkageSpec && !in_header(&child) {
                 continue;
             }
-            match child.get_kind() {
+            match kind {
                 EntityKind::LinkageSpec => {
                     // `extern "C"` in C++: its items have C linkage, in
                     // its namespaces too; an inner `extern "C++"`'s items
                     // have C++ linkage (marked first, so they stay so).
-                    let linkage = (self.lang == Lang::Cpp).then(|| linkage(&child)).flatten();
                     let mut items = self.members(&child, path, in_record);
-                    if let Some(linkage) = linkage {
+                    // Most blocks are of included files, and hold nothing here.
+                    if self.lang == Lang::Cpp
+                        && !items.is_empty()
+                        && let Some(linkage) = linkage(&child)
+                    {
                         mark_linkage(&mut items, linkage);
                     }
                     for item in items {
@@ -1277,7 +1288,7 @@ impl Walker<'_> {
             .get_children()
             .iter()
             .filter(|c| c.get_kind() == EntityKind::BaseSpecifier)
-            .filter_map(Entity::get_display_name)
+            .filter_map(base_name)
             .collect();
         if entity.is_definition() {
             self.scoped(entity, &full);
@@ -1632,11 +1643,62 @@ fn declares_concept(entity: &Entity) -> bool {
     })
 }
 
+/// The base class `entity` specifies, as written. Older versions of libclang
+/// name it in full, with its kind: `class geo::Shape` for `Shape`.
+fn base_name(entity: &Entity) -> Option<String> {
+    let name = entity.get_display_name()?;
+    let Some(full) = ["class ", "struct "]
+        .iter()
+        .find_map(|k| name.strip_prefix(k))
+    else {
+        return Some(name);
+    };
+    let range = entity.get_range()?;
+    let (start, end) = (range.get_start(), range.get_end());
+    if text::in_macro(&start) || text::in_macro(&end) {
+        return Some(full.to_owned());
+    }
+    let mut written = String::new();
+    let mut last_end = 0;
+    for token in range.tokenize() {
+        let word = token.get_spelling();
+        if token.get_kind() == TokenKind::Comment
+            || ["public", "protected", "private", "virtual"].contains(&word.as_str())
+        {
+            continue;
+        }
+        let at = token.get_range();
+        if !written.is_empty() && at.get_start().get_file_location().offset > last_end {
+            written.push(' ');
+        }
+        written.push_str(&word);
+        last_end = at.get_end().get_file_location().offset;
+    }
+    Some(if written.is_empty() {
+        full.to_owned()
+    } else {
+        written
+    })
+}
+
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
-/// `C++` (`extern "C++"`).
+/// `C++` (`extern "C++"`). One that a macro or another file opens is taken
+/// for `C`, unless the macro names the other.
 fn linkage(entity: &Entity) -> Option<&'static str> {
-    let tokens = entity.get_range()?.tokenize();
-    match tokens.get(1)?.get_spelling().as_str() {
+    let range = entity.get_range()?;
+    let (start, end) = (range.get_start(), range.get_end());
+    let used = start.get_expansion_location();
+    if text::in_macro(&start) {
+        let expansion = used.file?.get_offset_location(used.offset).get_entity();
+        let definition = expansion.and_then(|e| e.get_reference()?.get_range());
+        let is_cpp =
+            definition.is_some_and(|d| d.tokenize().iter().any(|t| t.get_spelling() == "\"C++\""));
+        return Some(if is_cpp { "C++" } else { "C" });
+    }
+    if used.file != end.get_expansion_location().file {
+        return Some("C");
+    }
+    match range.tokenize().get(1)?.get_spelling().as_str() {
         "\"C\"" => Some("C"),
         "\"C++\"" => Some("C++"),
         _ => None,
