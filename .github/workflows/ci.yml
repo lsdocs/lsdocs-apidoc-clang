@@ -30,6 +30,37 @@ jobs:
     permissions:
       contents: read
 
+  # The oldest libclang the plugin works with, and the newest.
+  libclang:
+    name: libclang ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["10", "22"]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: lsdocs/.github/.github/setup-repo@main
+        with:
+          mise-install-args: cargo:nur
+      # Ubuntu no longer has it; the one for Python has the library alone.
+      - name: Install libclang 10
+        if: matrix.version == '10'
+        run: |
+          pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP" libclang==10.0.1.0
+          unzip -q "$RUNNER_TEMP"/libclang-*.whl -d "$RUNNER_TEMP/libclang"
+          echo "LIBCLANG_PATH=$RUNNER_TEMP/libclang/clang/native" >> "$GITHUB_ENV"
+      - name: Install libclang ${{ matrix.version }}
+        if: matrix.version != '10'
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "libclang1-$VERSION"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-$VERSION/lib" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked --no-fail-fast
+
   # Each crate on its own rust-version (nur msrv installs the toolchains).
   msrv:
     uses: lsdocs/.github/.github/workflows/msrv.yml@main
