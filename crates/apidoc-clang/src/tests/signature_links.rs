@@ -17,10 +17,10 @@ fn linked_in(item: &Item) -> Vec<String> {
         .collect()
 }
 
-/// A header of the system's: its reserved namespaces are nobody's.
+/// The standard library's reserved namespaces are nobody's.
 const SYSTEM: &str = "\
 #pragma GCC system_header
-namespace sys { inline namespace __1 { struct text {}; } }
+namespace std { inline namespace __1 { struct text {}; } }
 ";
 
 const HEADER: &str = "\
@@ -31,6 +31,7 @@ const HEADER: &str = "\
 namespace app {
 using geo::Id;
 struct Circle;
+struct Holder { enum Late : int; friend struct Friend; };
 typedef Id Key;
 enum class Mode : unsigned { A };
 
@@ -48,11 +49,14 @@ template <class T, class U = Id> struct Box : geo::Shape, geo::Vec<T> {
   operator Id() const;
 };
 using Boxes = geo::Vec<Box<Id>>;
-sys::text name(geo::Inline);
+std::text name(geo::Inline);
 Id table[sizeof(Circle *)];
 Id very_long_function_name_for_wrapping(const Circle &first_parameter, const Circle &second_parameter, Id third);
 template <class T> Id twice(T t);
 }
+enum app::Holder::Late : int { L };
+struct Friend {};
+app::Holder::Late late(Friend f);
 ";
 
 const GEO: &str = "\
@@ -117,7 +121,7 @@ fn types_are_links() {
     assert_eq!(
         links("app::name"),
         [
-            "text -> sys::text (type)",
+            "text -> std::text (type)",
             "Inline -> geo::__v1::Inline (type)"
         ]
     );
@@ -141,6 +145,14 @@ fn types_are_links() {
         ]
     );
     assert_eq!(links("app::twice"), [id]);
+    assert_eq!(
+        links("late"),
+        [
+            "Holder -> app::Holder (type)",
+            "Late -> app::Holder::Late (type)",
+            "Friend -> Friend (type)"
+        ]
+    );
 }
 
 #[test]
@@ -150,6 +162,9 @@ fn tags_and_long_values() {
         "struct point {{ int x; }};\n\
          typedef struct {{ struct point at; }} pin_t;\n\
          struct point *find(pin_t *pin, struct unknown *u);\n\
+         struct outer {{ struct inner {{ int a; }} in; enum col {{ R }} c; struct later *l; }};\n\
+         struct later {{ int x; }};\n\
+         struct inner *nested(enum col c, struct outer *o, struct later *l);\n\
          struct point *all = (struct point *)\"{long}\" + sizeof(pin_t);\n"
     );
     let dir = Headers::new("signature-links-c", &[("a.h", &header)]);
@@ -161,6 +176,17 @@ fn tags_and_long_values() {
         [point, "pin_t -> pin_t (type)", "unknown -> unknown (type)"]
     );
     assert_eq!(links("pin_t"), [""; 0]);
+    assert_eq!(
+        links("nested"),
+        [
+            "inner -> outer::inner (type)",
+            "col -> outer::col (type)",
+            "outer -> outer (type)",
+            "later -> later (type)",
+        ]
+    );
+    find(&found.items, "outer::inner");
+    find(&found.items, "outer::col");
     assert_eq!(links("pin_t::at"), [point]);
     // Nothing past where the value is cut.
     assert_eq!(links("all"), [point, point]);
@@ -180,10 +206,24 @@ fn concepts() {
 template <class T> concept Shape = true;
 template <Shape T> void draw(T t);
 template <class T> requires Shape<T> void fill(T t);
+#if __clang_major__ == 10
+int is_10;
+#endif
 ";
     let dir = Headers::new("signature-links-concepts", &[("a.hpp", header)]);
     let found = dir.extract(json!({"paths": ["a.hpp"], "args": ["-std=c++20"]}));
     let links = |path: &str| linked(&found.items, path);
+    // 10 does not tell of them.
+    if found
+        .items
+        .iter()
+        .flat_map(Item::walk)
+        .any(|i| i.name() == "is_10")
+    {
+        assert_eq!(links("draw"), [""; 0]);
+        assert_eq!(links("fill"), [""; 0]);
+        return;
+    }
     assert_eq!(links("draw"), ["Shape -> Shape (concept)"]);
     assert_eq!(links("fill"), ["Shape -> Shape<T> (concept)"]);
 }

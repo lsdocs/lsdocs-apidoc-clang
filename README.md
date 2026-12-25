@@ -178,10 +178,10 @@ of it.
 ## Types in signatures
 
 The types and concepts a signature names are links to where they are
-documented: in these headers, or in another project that ext-ref has the
-inventory of. Others stay text. `Vec<bool>` leads to the specialization if
-that is documented, or else to `Vec`. The name of a macro is no link,
-whatever it stands for.
+documented: in these headers, or in another project whose inventory
+ext-ref reads. Others stay text. `Vec<bool>` leads to the specialization if
+that is documented, or else to `Vec`. A macro that stands for a type is no
+link to it (`#define RESULT geo::Id`).
 
 ## Images
 
@@ -247,7 +247,9 @@ goes for an item with `\private`, and for the text from `\internal` to
   name holds a space, which a directive's argument cannot.
 - A specialization a signature names (`Vec<bool>`) is found as it is
   written: `Vec<Id>` is not the documented `Vec<geo::Id>`, and leads to
-  `Vec`.
+  `Vec`, or to a `Vec<Id>` whose `Id` is another one.
+- The type an enum is made of (`enum E : byte`) and the concept of an
+  `auto` that is returned are no links: libclang does not tell of them.
 - The concepts that constrain a template are links only with a libclang
   that tells of them: 10 does not.
 - A function with an `auto` parameter has the comment of its declaration in

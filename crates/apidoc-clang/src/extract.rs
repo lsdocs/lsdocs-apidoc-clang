@@ -1697,9 +1697,25 @@ fn in_header(entity: &Entity) -> bool {
 /// The names of what `entity` is in, and its own.
 pub(crate) fn path_of(entity: &Entity) -> Vec<String> {
     let mut path = Vec::from_iter(own_name(entity));
-    let mut around = entity.get_semantic_parent();
+    // To C, a type defined in a struct is in the file; here it is in both.
+    let in_c = entity.get_language() == Some(clang::Language::C)
+        && entity.is_definition()
+        && matches!(
+            entity.get_kind(),
+            EntityKind::StructDecl | EntityKind::UnionDecl | EntityKind::EnumDecl
+        )
+        && entity
+            .get_semantic_parent()
+            .is_some_and(|p| p.get_semantic_parent().is_none());
+    let mut around = match in_c {
+        true => entity.get_lexical_parent(),
+        false => entity.get_semantic_parent(),
+    };
     while let Some(parent) = around {
-        around = parent.get_semantic_parent();
+        around = match in_c {
+            true => parent.get_lexical_parent(),
+            false => parent.get_semantic_parent(),
+        };
         // The outermost is the file.
         if around.is_some() {
             path.extend(own_name(&parent));

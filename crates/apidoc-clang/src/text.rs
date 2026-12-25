@@ -150,8 +150,31 @@ fn name_location<'tu>(entity: &Entity<'tu>) -> Option<SourceLocation<'tu>> {
 /// its name (`<bool>`), if any: it is a specialization. If nothing seems to
 /// close them (`<1 < 2>`), with what follows.
 pub(crate) fn arguments(entity: &Entity) -> Option<String> {
+    let range = written(entity)?;
+    // They seldom go past the head (`<X{}>`), and a body may be long.
+    let head = head(entity, &range);
+    head.and_then(|head| arguments_in(entity, head))
+        .filter(|(_, closed)| *closed)
+        .or_else(|| arguments_in(entity, range))
+        .map(|(arguments, _)| arguments)
+}
+
+/// The part of `range`, where `entity` is written, before its body.
+fn head<'tu>(entity: &Entity<'tu>, range: &SourceRange<'tu>) -> Option<SourceRange<'tu>> {
+    let name = entity.get_location()?.get_expansion_location();
+    let file = name.file?;
+    let source = file.get_contents()?;
+    let length = end_of_head(source.get(name.offset as usize..)?);
+    let end = name.offset + u32::try_from(length).ok()?;
+    (end < range.get_end().get_expansion_location().offset)
+        .then(|| SourceRange::new(range.get_start(), file.get_offset_location(end)))
+}
+
+/// The arguments after the name of `entity` in `range`, and whether they
+/// are closed there.
+fn arguments_in(entity: &Entity, range: SourceRange) -> Option<(String, bool)> {
     let name = entity.get_location()?.get_expansion_location().offset;
-    let tokens = written(entity)?.tokenize();
+    let tokens = range.tokenize();
     let mut after = tokens
         .iter()
         .filter(|t| t.get_kind() != TokenKind::Comment)
@@ -174,10 +197,10 @@ pub(crate) fn arguments(entity: &Entity) -> Option<String> {
         out.push(' ');
         out.push_str(&token);
         if angles == 0 {
-            break;
+            return Some((out, true));
         }
     }
-    Some(out)
+    Some((out, false))
 }
 
 /// Whether the declaration of `entity` starts with `template <`: that of a
@@ -391,9 +414,6 @@ fn named(entity: &Entity) -> Option<Named> {
     }
     let name = entity.get_name()?;
     let mut target = path_of(entity);
-    let system = entity
-        .get_location()
-        .is_some_and(|l| l.is_in_system_header());
     let last = target.pop()?;
     // `struct tag` in a function's parameters may be its first mention.
     let parent = entity.get_semantic_parent();
@@ -401,7 +421,9 @@ fn named(entity: &Entity) -> Option<Named> {
         target.pop();
     }
     // `std::__1::string` is `std::string` to everybody.
-    target.retain(|part| !(system && part.starts_with("__")));
+    if target.first().is_some_and(|first| first == "std") {
+        target.retain(|part| !part.starts_with("__"));
+    }
     target.push(last);
     // Which reads all of the declaration: not for each mention of a class.
     let role = match may_be_concept(entity) && declares_concept(entity) {
