@@ -36,7 +36,7 @@ struct Piece {
 }
 
 /// Whether what is at `location` comes from a macro. Its spelling location
-/// does not tell: that is where the macro is used before LLVM 18.
+/// does not tell: before LLVM 18, that is in the file.
 pub(crate) fn in_macro(location: &SourceLocation) -> bool {
     let used = location.get_expansion_location();
     used.file

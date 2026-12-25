@@ -1082,14 +1082,16 @@ impl Walker<'_> {
     fn members(&mut self, parent: &Entity, path: &[String], in_record: bool) -> Vec<Item> {
         let mut out: Vec<Item> = Vec::new();
         for child in parent.get_children() {
-            if !in_header(&child) {
-                continue;
-            }
             let kind = match child.get_kind() {
                 // Older versions of libclang name no kind for `extern "C"`.
                 EntityKind::UnexposedDecl if child.get_name().is_none() => EntityKind::LinkageSpec,
                 kind => kind,
             };
+            // A macro (`__BEGIN_DECLS`) or another file may open a linkage
+            // block that holds declarations of this one.
+            if kind != EntityKind::LinkageSpec && !in_header(&child) {
+                continue;
+            }
             match kind {
                 EntityKind::LinkageSpec => {
                     // `extern "C"` in C++: its items have C linkage, in
@@ -1638,10 +1640,13 @@ fn declares_concept(entity: &Entity) -> bool {
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
-/// `C++` (`extern "C++"`).
+/// `C++` (`extern "C++"`). One that a macro opens is `C`.
 fn linkage(entity: &Entity) -> Option<&'static str> {
-    let tokens = entity.get_range()?.tokenize();
-    match tokens.get(1)?.get_spelling().as_str() {
+    let range = entity.get_range()?;
+    if text::in_macro(&range.get_start()) {
+        return Some("C");
+    }
+    match range.tokenize().get(1)?.get_spelling().as_str() {
         "\"C\"" => Some("C"),
         "\"C++\"" => Some("C++"),
         _ => None,

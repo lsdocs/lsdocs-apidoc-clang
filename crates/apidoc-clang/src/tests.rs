@@ -1298,6 +1298,36 @@ fn extern_cpp_inside_extern_c_is_not_c() {
     assert_eq!(h.extra.get("linkage").map(String::as_str), Some("C"));
 }
 
+/// A block that a macro or an included file opens is one all the same; what
+/// that file declares is not the header's.
+#[test]
+fn extern_c_from_elsewhere() {
+    let dir = Headers::new(
+        "extern-c-macro",
+        &[
+            (
+                "lib.hpp",
+                "#define BEGIN_DECLS extern \"C\" {\n#define END_DECLS }\nBEGIN_DECLS\n\
+                 /** F. */\nint f(int a);\nEND_DECLS\n#include \"open.inc\"\n/** G. */\nint g(int a);\n}\n\
+                 /** H. */\nint h(int a);\n",
+            ),
+            ("open.inc", "extern \"C\" {\nint theirs(int a);\n"),
+        ],
+    );
+    let found = dir.extract(json!({"paths": ["lib.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (name, linkage) in [("f", Some("C")), ("g", Some("C")), ("h", None)] {
+        let item = find(&found.items, name);
+        assert_eq!(
+            item.extra.get("linkage").map(String::as_str),
+            linkage,
+            "{name}"
+        );
+    }
+    let mut all = found.items.iter().flat_map(Item::walk);
+    assert!(!all.any(|i| i.name() == "theirs"));
+}
+
 #[test]
 fn extern_c_reaches_into_namespaces() {
     let dir = Headers::new(
