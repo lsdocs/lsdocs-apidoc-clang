@@ -1304,15 +1304,25 @@ fn bases_are_as_written() {
         "bases",
         &[(
             "a.hpp",
-            "namespace n { struct A {}; template <class T> struct B {}; }\nusing namespace n;\n\
-             struct D : public virtual A, protected B<unsigned int>, n::B<int> {};\n",
+            "#define BASE A\n#define PUB public\n#define PA public A\n#define ID(x) x\n\
+             namespace n { struct A {}; template <class... T> struct B {}; }\nusing namespace n;\n\
+             struct D : public virtual /* why */ A, protected // the base\n B<const char *, unsigned int>, n::B<int> {};\n\
+             struct M1 : BASE {};\nstruct M2 : PUB A {};\nstruct M3 : PA {};\nstruct M4 : public ID(A) {};\n",
         )],
     );
     let found = dir.extract(json!({"paths": ["a.hpp"]}));
     assert_eq!(
         find(&found.items, "D").bases,
-        ["A", "B<unsigned int>", "n::B<int>"]
+        ["A", "B<const char *, unsigned int>", "n::B<int>"]
     );
+    // Older versions of libclang name these in full.
+    for name in ["M1", "M2", "M3", "M4"] {
+        let bases = &find(&found.items, name).bases;
+        assert!(
+            ["A", "n::A"].contains(&bases[0].as_str()),
+            "{name}: {bases:?}"
+        );
+    }
 }
 
 /// A block that a macro or an included file opens is one all the same; what
@@ -1326,14 +1336,22 @@ fn extern_c_from_elsewhere() {
                 "lib.hpp",
                 "#define BEGIN_DECLS extern \"C\" {\n#define END_DECLS }\nBEGIN_DECLS\n\
                  /** F. */\nint f(int a);\nEND_DECLS\n#include \"open.inc\"\n/** G. */\nint g(int a);\n}\n\
-                 /** H. */\nint h(int a);\n",
+                 /** H. */\nint h(int a);\n\
+                 #define EXTERN_CXX extern \"C++\"\n\
+                 BEGIN_DECLS\nEXTERN_CXX int i(int a);\nEND_DECLS\nEXTERN_CXX { int j(int a); }\n",
             ),
             ("open.inc", "extern \"C\" {\nint theirs(int a);\n"),
         ],
     );
     let found = dir.extract(json!({"paths": ["lib.hpp"]}));
     assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
-    for (name, linkage) in [("f", Some("C")), ("g", Some("C")), ("h", None)] {
+    for (name, linkage) in [
+        ("f", Some("C")),
+        ("g", Some("C")),
+        ("h", None),
+        ("i", Some("C++")),
+        ("j", Some("C++")),
+    ] {
         let item = find(&found.items, name);
         assert_eq!(
             item.extra.get("linkage").map(String::as_str),

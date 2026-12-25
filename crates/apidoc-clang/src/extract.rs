@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
 use clang::source::File;
+use clang::token::TokenKind;
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
     DocNode, DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
@@ -1097,9 +1098,12 @@ impl Walker<'_> {
                     // `extern "C"` in C++: its items have C linkage, in
                     // its namespaces too; an inner `extern "C++"`'s items
                     // have C++ linkage (marked first, so they stay so).
-                    let linkage = (self.lang == Lang::Cpp).then(|| linkage(&child)).flatten();
                     let mut items = self.members(&child, path, in_record);
-                    if let Some(linkage) = linkage {
+                    // Most blocks are of included files, and hold nothing here.
+                    if self.lang == Lang::Cpp
+                        && !items.is_empty()
+                        && let Some(linkage) = linkage(&child)
+                    {
                         mark_linkage(&mut items, linkage);
                     }
                     for item in items {
@@ -1643,32 +1647,55 @@ fn declares_concept(entity: &Entity) -> bool {
 /// name it in full, with its kind: `class geo::Shape` for `Shape`.
 fn base_name(entity: &Entity) -> Option<String> {
     let name = entity.get_display_name()?;
-    if !["class ", "struct "].iter().any(|k| name.starts_with(k)) {
+    let Some(full) = ["class ", "struct "]
+        .iter()
+        .find_map(|k| name.strip_prefix(k))
+    else {
         return Some(name);
+    };
+    let range = entity.get_range()?;
+    let (start, end) = (range.get_start(), range.get_end());
+    if text::in_macro(&start) || text::in_macro(&end) {
+        return Some(full.to_owned());
     }
-    let tokens = entity.get_range()?.tokenize();
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut written = String::new();
-    for token in tokens.iter().map(|t| t.get_spelling()) {
-        if ["public", "protected", "private", "virtual"].contains(&token.as_str()) {
+    let mut last_end = 0;
+    for token in range.tokenize() {
+        let word = token.get_spelling();
+        if token.get_kind() == TokenKind::Comment
+            || ["public", "protected", "private", "virtual"].contains(&word.as_str())
+        {
             continue;
         }
-        if written.ends_with(is_word) && token.starts_with(is_word) {
+        let at = token.get_range();
+        if !written.is_empty() && at.get_start().get_file_location().offset > last_end {
             written.push(' ');
         }
-        written.push_str(&token);
+        written.push_str(&word);
+        last_end = at.get_end().get_file_location().offset;
     }
-    Some(if written.is_empty() { name } else { written })
+    Some(if written.is_empty() {
+        full.to_owned()
+    } else {
+        written
+    })
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
-/// `C++` (`extern "C++"`). One that a macro or another
-/// file opens is taken for `C`.
+/// `C++` (`extern "C++"`). One that a macro or another file opens is taken
+/// for `C`, unless the macro names the other.
 fn linkage(entity: &Entity) -> Option<&'static str> {
     let range = entity.get_range()?;
     let (start, end) = (range.get_start(), range.get_end());
-    let one_file = start.get_expansion_location().file == end.get_expansion_location().file;
-    if text::in_macro(&start) || !one_file {
+    let used = start.get_expansion_location();
+    if text::in_macro(&start) {
+        let expansion = used.file?.get_offset_location(used.offset).get_entity();
+        let definition = expansion.and_then(|e| e.get_reference()?.get_range());
+        let is_cpp =
+            definition.is_some_and(|d| d.tokenize().iter().any(|t| t.get_spelling() == "\"C++\""));
+        return Some(if is_cpp { "C++" } else { "C" });
+    }
+    if used.file != end.get_expansion_location().file {
         return Some("C");
     }
     match range.tokenize().get(1)?.get_spelling().as_str() {
