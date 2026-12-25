@@ -2,7 +2,7 @@
 
 use crate::marks::{bare, naming};
 use clang::Entity;
-use clang::source::SourceRange;
+use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
 use lsdocs_apidoc::docstring::{
     closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
@@ -35,15 +35,23 @@ struct Piece {
     space: bool,
 }
 
+/// Whether what is at `location` comes from a macro. Its spelling location
+/// does not tell: that is where the macro is used before LLVM 18.
+pub(crate) fn in_macro(location: &SourceLocation) -> bool {
+    let used = location.get_expansion_location();
+    used.file
+        .is_some_and(|file| file.get_offset_location(used.offset) != *location)
+}
+
 /// Where `entity` is written. libclang's range starts in the definition of
 /// a macro that starts the declaration (`API int f(void)`).
 pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
     let range = entity.get_range()?;
     let start = range.get_start();
-    let used = start.get_expansion_location();
-    if start.get_spelling_location() == used {
+    if !in_macro(&start) {
         return Some(range);
     }
+    let used = start.get_expansion_location();
     let end = range.get_end().get_expansion_location();
     let from = used.file?.get_offset_location(used.offset);
     let to = end.file?.get_offset_location(end.offset);

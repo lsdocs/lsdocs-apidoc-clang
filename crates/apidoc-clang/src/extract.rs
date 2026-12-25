@@ -1085,7 +1085,12 @@ impl Walker<'_> {
             if !in_header(&child) {
                 continue;
             }
-            match child.get_kind() {
+            let kind = match child.get_kind() {
+                // Older versions of libclang name no kind for `extern "C"`.
+                EntityKind::UnexposedDecl if child.get_name().is_none() => EntityKind::LinkageSpec,
+                kind => kind,
+            };
+            match kind {
                 EntityKind::LinkageSpec => {
                     // `extern "C"` in C++: its items have C linkage, in
                     // its namespaces too; an inner `extern "C++"`'s items
