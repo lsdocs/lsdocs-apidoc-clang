@@ -430,9 +430,19 @@ fn declared_name(signature: &str) -> Option<String> {
     let head = sig[..end].trim_end();
     // The last word, with its qualifiers (`ns::Point::norm`, `~Shape`,
     // `operator+`).
+    let mut depth = 0i32;
     let start = head
-        .rfind(|c: char| c.is_whitespace() || c == '*' || c == '&')
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| {
+            match c {
+                '>' => depth += 1,
+                '<' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && (c.is_whitespace() || c == '*' || c == '&')
+        })
+        .map_or(0, |(i, _)| i + 1);
     let name = head[start..].trim_start_matches(['*', '&']);
     let name = if name.is_empty() {
         head.split_whitespace().last()?

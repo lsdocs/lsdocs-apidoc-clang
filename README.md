@@ -152,8 +152,28 @@ namespaces, or without that if it has `:no-members:`:
 ```
 
 The name is the one it is included by, or, for an entry of `paths` with a
-`module`, that module's. `c:obj` and `\ref` link to the header by it, unless
+`module`, that module's. `c:obj` (`cpp:obj` for a C++ header) and `\ref`
+link to the header by it, unless
 it is also that of a member (`h` of `struct rect`, and `rect.h`).
+
+## Specializations
+
+A specialization of a class, struct, union or variable template that has a
+doc comment is an item of its own, with its members. Its name is the one it
+is written with, and the spaces in it make no difference:
+
+```markdown
+:::{cpp:auto-struct} geo::Vec<bool>
+:::
+
+{cpp:struct}`geo::Vec<T*>`, {cpp:func}`Vec<bool>::at`
+```
+
+The template lists them, linked if they are on a page. One of a template from
+elsewhere (`template <> struct std::hash<Id>`) is in that namespace, `std`.
+One without a doc comment is left out, and so are instantiations
+(`template struct Vec<int>;`). A specialization of a function is an overload
+of it.
 
 ## Images
 
@@ -203,7 +223,6 @@ goes for an item with `\private`, and for the text from `\internal` to
   are reported without a place.
 - Overloads are one item, with the signature and the comment of each: a
   link goes to them all.
-- Template specializations are left out.
 - A header held by several entries is named by the outermost one, and
   only directories no other directory holds are include directories: a
   nested entry sets its `language`, `doc_format` and `doc_style` and
@@ -219,13 +238,15 @@ goes for an item with `\private`, and for the text from `\internal` to
 - A conversion function (`operator bool`) has no auto directive: its
   name holds a space, which a directive's argument cannot.
 - Types in signatures are text, not links.
+- A function with an `auto` parameter has the comment of its declaration in
+  the class, not that of its definition outside of it.
 - The executable has no prebuilt release for Linux with musl: a
   static musl binary cannot load libclang (`cargo install` with a
   dynamically linked musl works).
 
 ## TODO
 
-- [ ] Specializations, linked types.
+- [ ] Linked types.
 - [ ] Objective-C (and Objective-C++): libclang parses them too; an
       `objc` domain (classes, protocols, categories, methods by
       selector) would join `c` and `cpp` in the plugin.

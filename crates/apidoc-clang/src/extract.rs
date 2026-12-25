@@ -14,6 +14,7 @@ use clang::diagnostic::Severity as ClangSeverity;
 use clang::source::File;
 use clang::token::TokenKind;
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
+use lsdocs_apidoc::index::{end_of_arguments, split_name};
 use lsdocs_apidoc::{
     DocNode, DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
 };
@@ -24,7 +25,7 @@ use serde_json::Value;
 use lsdocs_apidoc_plugin::{Language, Run};
 
 use crate::Lang;
-use crate::marks::{Marks, Named, bare};
+use crate::marks::{Marks, Named, bare, may_name};
 use crate::overloads;
 use crate::text::{self, Of, Stop};
 
@@ -556,6 +557,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             found.diagnostics.push(problem);
         }
     }
+    list_specializations(&mut found.items, "cpp", settings.internal);
     refer_to_labels(&mut found.items, &labels.into_inner());
     Ok(found)
 }
@@ -666,6 +668,33 @@ struct Spot {
     path: Vec<String>,
 }
 
+impl Spot {
+    /// Whether the arguments in `written`, the end of its path as a comment
+    /// writes it, are the parameters of the templates they are written for.
+    fn has_parameters(&self, written: &[String], headers: &[Item]) -> bool {
+        let above = self.path.len() - written.len().min(self.path.len());
+        written.iter().enumerate().all(|(i, part)| {
+            let Some(arguments) = part.strip_prefix(bare(part)).filter(|a| !a.is_empty()) else {
+                return true;
+            };
+            // An item may be written outside of what its path names.
+            let template = (2..=self.way.len())
+                .filter_map(|end| item_at(headers, &self.way[..end]))
+                .find(|item| item.path.len() == above + i + 1);
+            let signature = template.and_then(|i| i.signature.as_ref()?.text.as_deref());
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let words = |text: &'_ str| -> BTreeSet<String> {
+                let words = text.split(|c| !is_word(c)).filter(|w| !w.is_empty());
+                words.map(str::to_owned).collect()
+            };
+            let head = signature
+                .and_then(|s| s.split_once('\n'))
+                .map(|(head, _)| head);
+            head.is_some_and(|head| words(arguments).is_subset(&words(head)))
+        })
+    }
+}
+
 /// The items of each language by their own names, as comments write them.
 struct Spots(BTreeMap<(String, String), Vec<Spot>>);
 
@@ -674,25 +703,30 @@ impl Spots {
         let mut places = Self(BTreeMap::new());
         for (i, header) in headers.iter().enumerate() {
             let domain = header.domain.as_deref().unwrap_or_default();
-            places.add(&header.members, domain, &mut vec![i], &mut Vec::new());
+            places.add(&header.members, domain, &mut vec![i]);
         }
         places
     }
 
-    fn add(&mut self, items: &[Item], domain: &str, way: &mut Vec<usize>, path: &mut Vec<String>) {
+    fn add(&mut self, items: &[Item], domain: &str, way: &mut Vec<usize>) {
         for (i, item) in items.iter().enumerate() {
             way.push(i);
-            path.push(bare(item.name()).to_owned());
+            let name = match item.kind.is_callable() {
+                true => bare(item.name()),
+                false => item.name(),
+            };
+            let mut path = item.path.clone();
+            path.pop();
+            path.push(name.to_owned());
             self.0
-                .entry((domain.to_owned(), bare(item.name()).to_owned()))
+                .entry((domain.to_owned(), name.to_owned()))
                 .or_default()
                 .push(Spot {
                     way: way.clone(),
-                    path: path.clone(),
+                    path,
                 });
-            self.add(&item.members, domain, way, path);
+            self.add(&item.members, domain, way);
             way.pop();
-            path.pop();
         }
     }
 }
@@ -735,7 +769,26 @@ impl NamedDoc {
     /// or else the only one whose name ends so. Of several declarations, the
     /// one with its parameters, in its own file.
     fn find<'p>(&self, headers: &[Item], places: &'p Spots) -> Result<&'p Spot, String> {
-        let path = &self.named.path;
+        let written = &self.named.path;
+        let found = self.find_at(written, headers, places);
+        let bare: Vec<String> = written.iter().map(|p| bare(p).to_owned()).collect();
+        if found.is_ok() || bare == *written {
+            return found;
+        }
+        // `Vec<T>` is the template itself, if `T` is its own parameter.
+        match self.find_at(&bare, headers, places) {
+            Ok(place) if place.has_parameters(written, headers) => Ok(place),
+            _ => found,
+        }
+    }
+
+    /// [`NamedDoc::find`], of `path`.
+    fn find_at<'p>(
+        &self,
+        path: &[String],
+        headers: &[Item],
+        places: &'p Spots,
+    ) -> Result<&'p Spot, String> {
         let name = path.join("::");
         let missing = || format!("no `{name}` here to document");
         let last = path.last().cloned().unwrap_or_default();
@@ -954,8 +1007,7 @@ impl Walker<'_> {
         if let Some(range) = entity.get_range() {
             let from = range.get_start().get_file_location().line;
             let to = range.get_end().get_file_location().line;
-            let path = path.iter().map(|p| bare(p).to_owned()).collect();
-            self.scopes.push(((from, to), path));
+            self.scopes.push(((from, to), path.to_vec()));
         }
     }
 
@@ -976,9 +1028,9 @@ impl Walker<'_> {
         for named in &self.marks.named {
             let name = named.path.last().map(String::as_str);
             let (from, to) = named.range;
-            let is_taken = taken
-                .iter()
-                .any(|((a, b), of)| *a <= from && to <= *b && Some(of.as_str()) == name);
+            let is_taken = taken.iter().any(|((a, b), of)| {
+                *a <= from && to <= *b && name.is_some_and(|n| may_name(n, of))
+            });
             let raw = self.source.get(from..to);
             let (false, Some(raw)) = (is_taken, raw) else {
                 continue;
@@ -1024,10 +1076,9 @@ impl Walker<'_> {
 
     /// `entity`'s doc comment.
     fn comment(&self, entity: &Entity) -> Option<Doc> {
-        let raw = entity.get_comment()?;
-        let name = entity.get_name();
+        let (raw, range) = self.raw_comment(entity)?;
+        let name = own_name(entity);
         let name = name.as_deref();
-        let range = self.comment_range(entity, &raw);
         self.took(range, name);
         self.doc(
             &text::strip_own(&raw, name, self.internal),
@@ -1036,10 +1087,34 @@ impl Walker<'_> {
         )
     }
 
+    /// The comment of `entity` as written, and where it is in this file, if
+    /// it is.
+    fn raw_comment(&self, entity: &Entity) -> Option<(String, Option<(usize, usize)>)> {
+        if let Some(raw) = entity.get_comment() {
+            let range = self.comment_range(entity, &raw);
+            return Some((raw, range));
+        }
+        // libclang finds the comment by where the declaration starts, which
+        // it does not know of a function with an `auto` parameter.
+        if entity.get_range().is_some() || !in_header(entity) {
+            return None;
+        }
+        let start = text::written(entity)?.get_start().get_file_location();
+        let range = text::comment_before(self.source, start.offset as usize)?;
+        let raw = self.source.get(range.0..range.1)?;
+        Some((raw.to_owned(), Some(range)))
+    }
+
+    /// Whether `entity`'s comment makes it private.
+    fn is_private(&self, entity: &Entity) -> bool {
+        self.raw_comment(entity)
+            .is_some_and(|(raw, _)| text::is_private(&raw, own_name(entity).as_deref()))
+    }
+
     /// Notes that the comment at `range` is that of the declaration `name`.
     fn took(&self, range: Option<(usize, usize)>, name: Option<&str>) {
         if let (Some(range), Some(name)) = (range, name) {
-            self.taken.borrow_mut().push((range, bare(name).to_owned()));
+            self.taken.borrow_mut().push((range, name.to_owned()));
         }
     }
 
@@ -1115,11 +1190,10 @@ impl Walker<'_> {
                         continue; // Anonymous: internal linkage.
                     };
                     let mut full = path.to_vec();
-                    full.push(name.clone());
+                    full.push(name);
                     self.scoped(&child, &full);
                     let members = self.members(&child, &full, false);
-                    let mut item = Item::new(ItemKind::Namespace, full);
-                    item.signature = Some(text_signature(format!("namespace {name}")));
+                    let mut item = namespace(full);
                     item.location = self.location(&child);
                     // An opening in hidden lines says nothing of the others.
                     let line = item.location.as_ref().and_then(|l| l.line);
@@ -1129,9 +1203,7 @@ impl Walker<'_> {
                     if shown {
                         self.set_docs(&mut item, &child);
                     }
-                    if matches!(name.as_str(), "detail" | "details" | "internal" | "impl")
-                        || shown && is_private(&child)
-                    {
+                    if shown && self.is_private(&child) {
                         item.visibility = Visibility::Private;
                     }
                     item.members = members;
@@ -1141,7 +1213,8 @@ impl Walker<'_> {
                 EntityKind::ClassDecl
                 | EntityKind::StructDecl
                 | EntityKind::UnionDecl
-                | EntityKind::ClassTemplate => {
+                | EntityKind::ClassTemplate
+                | EntityKind::ClassTemplatePartialSpecialization => {
                     if child.is_anonymous_record_decl() {
                         // C11's anonymous members: their fields are the
                         // parent's.
@@ -1152,7 +1225,7 @@ impl Walker<'_> {
                         continue;
                     }
                     if let Some(item) = self.record(&child, path, None) {
-                        push(&mut out, item);
+                        merge(&mut out, self.in_namespaces(&child, item, path.len()));
                     }
                 }
                 EntityKind::EnumDecl => {
@@ -1195,11 +1268,18 @@ impl Walker<'_> {
                         push(&mut out, item);
                     }
                 }
-                // Kinds the crate does not name; older versions of libclang
-                // name no kind for a concept.
+                // Kinds the crate does not name; libclang names no kind for
+                // a variable template, nor older versions for a concept.
                 EntityKind::NotImplemented | EntityKind::UnexposedDecl => {
-                    if let Some(item) = self.concept(&child, path) {
-                        push(&mut out, item);
+                    if declares_concept(&child) {
+                        if let Some(item) = self.concept(&child, path) {
+                            push(&mut out, item);
+                        }
+                    } else if child.get_name().is_some_and(|n| !n.is_empty())
+                        && text::has_template_head(&child)
+                        && let Some(item) = self.variable(&child, path, in_record)
+                    {
+                        merge(&mut out, self.in_namespaces(&child, item, path.len()));
                     }
                 }
                 _ => {}
@@ -1233,8 +1313,17 @@ impl Walker<'_> {
             Some(Accessibility::Protected) => Visibility::Protected,
             _ => Visibility::Public,
         };
+        // A specialization is as hidden as its template.
+        if !item.kind.is_callable() && item.name().contains('<') {
+            match self.template_visibility(entity) {
+                Visibility::Public => {}
+                hidden if item.visibility == Visibility::Public => item.visibility = hidden,
+                Visibility::Private => item.visibility = Visibility::Private,
+                _ => {}
+            }
+        }
         let line = item.location.as_ref().and_then(|l| l.line);
-        if is_private(entity) || line.is_some_and(|l| self.marks.hides(l)) {
+        if self.is_private(entity) || line.is_some_and(|l| self.marks.hides(l)) {
             item.visibility = Visibility::Private;
         }
         item.groups = line.map(|l| self.marks.groups(l)).unwrap_or_default();
@@ -1244,10 +1333,9 @@ impl Walker<'_> {
     /// A class, struct or union (named `name`, for a typedef of an
     /// anonymous one).
     fn record(&mut self, entity: &Entity, path: &[String], name: Option<&str>) -> Option<Item> {
-        // Specializations document as their template.
-        if entity.get_template().is_some()
-            || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization
-        {
+        let specialization = entity.get_template().is_some()
+            || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization;
+        if specialization && !self.says(entity) {
             return None;
         }
         if !entity.is_definition() {
@@ -1255,8 +1343,8 @@ impl Walker<'_> {
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
             let says = self.comment(entity).is_some()
-                || is_private(entity)
-                || entity.get_name().is_some_and(|n| self.marks.names(&n));
+                || self.is_private(entity)
+                || own_name(entity).is_some_and(|n| self.marks.names(&n));
             if has_definition || !says {
                 return None;
             }
@@ -1265,12 +1353,18 @@ impl Walker<'_> {
         if name.is_none() && unnamed(entity) {
             return None;
         }
-        let name = name.map(str::to_owned).or_else(|| entity.get_name())?;
+        let mut full = match specialization {
+            true => path_of(entity),
+            false => path.to_vec(),
+        };
+        if !specialization {
+            full.push(name.map(str::to_owned).or_else(|| entity.get_name())?);
+        }
         if self.seen(entity) {
             return None;
         }
         let kind = match entity.get_kind() {
-            EntityKind::ClassTemplate => {
+            EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization => {
                 entity.get_template_kind().unwrap_or(EntityKind::ClassDecl)
             }
             other => other,
@@ -1280,8 +1374,6 @@ impl Walker<'_> {
             EntityKind::UnionDecl => ItemKind::Union,
             _ => ItemKind::Class,
         };
-        let mut full = path.to_vec();
-        full.push(name);
         let sig = text::declaration(entity, Stop::Body);
         let mut item = self.item(entity, kind, full.clone(), sig);
         item.bases = entity
@@ -1296,6 +1388,59 @@ impl Walker<'_> {
             ungroup(&mut item.members, &item.groups);
         }
         Some(item)
+    }
+
+    /// Whether the specialization `entity` is to be documented: it has a
+    /// comment, and is no instantiation.
+    fn says(&self, entity: &Entity) -> bool {
+        text::has_template_head(entity)
+            && (self.raw_comment(entity).is_some()
+                || own_name(entity).is_some_and(|n| self.marks.names(&n)))
+    }
+
+    /// How visible the template of the specialization `entity` is.
+    fn template_visibility(&self, entity: &Entity) -> Visibility {
+        let mut visibility = Visibility::Public;
+        let mut around = entity.get_template().or(Some(*entity));
+        while let Some(outer) = around {
+            if matches!(
+                outer.get_kind(),
+                EntityKind::Namespace | EntityKind::TranslationUnit
+            ) {
+                break;
+            }
+            match outer.get_accessibility() {
+                Some(Accessibility::Private) => return Visibility::Private,
+                Some(Accessibility::Protected) => visibility = Visibility::Protected,
+                _ => {}
+            }
+            if self.is_private(&outer) {
+                return Visibility::Private;
+            }
+            around = outer.get_semantic_parent();
+        }
+        visibility
+    }
+
+    /// `item` of the specialization `entity`, which is written in a scope of
+    /// `depth` names, in the namespaces it names besides (`std::hash<Id>`).
+    fn in_namespaces(&self, entity: &Entity, mut item: Item, depth: usize) -> Item {
+        let mut around = entity.get_semantic_parent();
+        let mut namespaces = 0;
+        while let Some(parent) = around {
+            namespaces += usize::from(
+                parent.get_kind() == EntityKind::Namespace && parent.get_name().is_some(),
+            );
+            around = parent.get_semantic_parent();
+        }
+        let path = item.path.clone();
+        for end in (depth + 1..=namespaces.min(path.len().saturating_sub(1))).rev() {
+            let mut outer = namespace(path[..end].to_vec());
+            outer.location = self.location(entity);
+            outer.members.push(item);
+            item = outer;
+        }
+        item
     }
 
     fn enumeration(
@@ -1390,7 +1535,16 @@ impl Walker<'_> {
     }
 
     fn variable(&mut self, entity: &Entity, path: &[String], in_record: bool) -> Option<Item> {
-        let name = entity.get_name()?;
+        let mut full = path.to_vec();
+        let name = own_name(entity)?;
+        if name.contains('<') {
+            if !self.says(entity) {
+                return None;
+            }
+            full = path_of(entity);
+        } else {
+            full.push(name);
+        }
         if self.seen(entity) {
             return None;
         }
@@ -1405,8 +1559,6 @@ impl Walker<'_> {
             _ if in_record => ItemKind::Field,
             _ => ItemKind::Variable,
         };
-        let mut full = path.to_vec();
-        full.push(name);
         let sig = text::declaration(entity, Stop::Whole).map(|s| text::cut(&s));
         // A constant is a variable to directives and roles.
         let construct = (kind == ItemKind::Constant).then(|| "variable".to_owned());
@@ -1545,24 +1697,102 @@ fn in_header(entity: &Entity) -> bool {
 
 /// The names of what `entity` is in, and its own.
 fn path_of(entity: &Entity) -> Vec<String> {
-    let mut path = Vec::from_iter(entity.get_name());
+    let mut path = Vec::from_iter(own_name(entity));
     let mut around = entity.get_semantic_parent();
     while let Some(parent) = around {
         around = parent.get_semantic_parent();
         // The outermost is the file.
         if around.is_some() {
-            path.extend(parent.get_name());
+            path.extend(own_name(&parent));
         }
     }
     path.reverse();
     path
 }
 
-/// Whether `entity`'s comment makes it private.
-fn is_private(entity: &Entity) -> bool {
-    entity
-        .get_comment()
-        .is_some_and(|raw| text::is_private(&raw, entity.get_name().as_deref()))
+/// The name of `entity`, with the arguments of a specialization of a class
+/// or variable template: `Vec<bool>`.
+fn own_name(entity: &Entity) -> Option<String> {
+    let name = entity.get_name()?;
+    let may_have = match entity.get_kind() {
+        EntityKind::ClassTemplatePartialSpecialization => true,
+        EntityKind::UnexposedDecl | EntityKind::NotImplemented | EntityKind::VarDecl => {
+            text::has_template_head(entity)
+        }
+        EntityKind::ClassDecl | EntityKind::StructDecl | EntityKind::UnionDecl => {
+            entity.get_template().is_some()
+        }
+        _ => false,
+    };
+    let Some(arguments) = may_have.then(|| text::arguments(entity)).flatten() else {
+        return Some(name);
+    };
+    match end_of_arguments(&arguments) {
+        Some(_) => split_name(&format!("{name}{arguments}")).pop(),
+        // libclang knows better which bracket is which, except for variables.
+        None => entity
+            .get_display_name()
+            .filter(|n| n.contains('<'))
+            .or_else(|| {
+                let end = arguments.rfind('>')? + 1;
+                Some(format!("{name}{}", &arguments[..end]))
+            }),
+    }
+}
+
+/// The namespace at `path`.
+fn namespace(path: Vec<String>) -> Item {
+    let mut item = Item::new(ItemKind::Namespace, path);
+    let name = item.name().to_owned();
+    item.signature = Some(text_signature(format!("namespace {name}")));
+    if matches!(name.as_str(), "detail" | "details" | "internal" | "impl") {
+        item.visibility = Visibility::Private;
+    }
+    item
+}
+
+/// Lists the specializations of each template among `items` below its doc
+/// comment, hidden ones only if `private`.
+fn list_specializations(items: &mut [Item], domain: &str, private: bool) {
+    let mut lists: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for item in items.iter().flat_map(Item::walk) {
+        let template = bare(item.name());
+        if item.kind.is_callable()
+            || template == item.name()
+            || item.visibility == Visibility::Private && !private
+        {
+            continue;
+        }
+        let mut path = item.path.clone();
+        path.pop();
+        path.push(template.to_owned());
+        lists.entry(path).or_default().push(item.name().to_owned());
+    }
+    fn add(items: &mut [Item], domain: &str, lists: &mut BTreeMap<Vec<String>, Vec<String>>) {
+        for item in items {
+            add(&mut item.members, domain, lists);
+            let Some(names) = lists.remove(&item.path) else {
+                continue;
+            };
+            let mut lines = Vec::new();
+            for name in names {
+                lines.push(format!("- {}", placeholder(item.docs_nodes.len())));
+                item.docs_nodes.push(RecordedNode {
+                    original: name.clone(),
+                    node: DocNode::Mention {
+                        domain: domain.to_owned(),
+                        target: name,
+                        scope: None,
+                    },
+                });
+            }
+            item.sections
+                .push(("Specializations".to_owned(), lines.join("\n")));
+        }
+    }
+    if !lists.is_empty() {
+        add(items, domain, &mut lists);
+    }
 }
 
 /// A doc comment as an item holds it.
