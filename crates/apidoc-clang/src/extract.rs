@@ -1647,11 +1647,17 @@ fn base_name(entity: &Entity) -> Option<String> {
         return Some(name);
     }
     let tokens = entity.get_range()?.tokenize();
-    let written: String = tokens
-        .iter()
-        .map(|t| t.get_spelling())
-        .filter(|t| !["public", "protected", "private", "virtual"].contains(&t.as_str()))
-        .collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut written = String::new();
+    for token in tokens.iter().map(|t| t.get_spelling()) {
+        if ["public", "protected", "private", "virtual"].contains(&token.as_str()) {
+            continue;
+        }
+        if written.ends_with(is_word) && token.starts_with(is_word) {
+            written.push(' ');
+        }
+        written.push_str(&token);
+    }
     Some(if written.is_empty() { name } else { written })
 }
 

@@ -1298,6 +1298,23 @@ fn extern_cpp_inside_extern_c_is_not_c() {
     assert_eq!(h.extra.get("linkage").map(String::as_str), Some("C"));
 }
 
+#[test]
+fn bases_are_as_written() {
+    let dir = Headers::new(
+        "bases",
+        &[(
+            "a.hpp",
+            "namespace n { struct A {}; template <class T> struct B {}; }\nusing namespace n;\n\
+             struct D : public virtual A, protected B<unsigned int>, n::B<int> {};\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(
+        find(&found.items, "D").bases,
+        ["A", "B<unsigned int>", "n::B<int>"]
+    );
+}
+
 /// A block that a macro or an included file opens is one all the same; what
 /// that file declares is not the header's.
 #[test]
