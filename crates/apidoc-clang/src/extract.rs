@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
-use clang::source::File;
+use clang::source::{File, SourceLocation};
 use clang::{Accessibility, Entity, EntityKind, Index, TranslationUnit, Unsaved};
 use lsdocs_apidoc::{
     DocNode, DocSpan, Item, ItemKind, Location, RecordedNode, Signature, Visibility, placeholder,
@@ -1640,10 +1640,12 @@ fn declares_concept(entity: &Entity) -> bool {
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
-/// `C++` (`extern "C++"`). One that a macro opens is `C`.
+/// `C++` (`extern "C++"`). One that a macro or another
+/// file opens is taken for `C`.
 fn linkage(entity: &Entity) -> Option<&'static str> {
     let range = entity.get_range()?;
-    if text::in_macro(&range.get_start()) {
+    let file = |l: SourceLocation| l.get_expansion_location().file;
+    if text::in_macro(&range.get_start()) || file(range.get_start()) != file(range.get_end()) {
         return Some("C");
     }
     match range.tokenize().get(1)?.get_spelling().as_str() {
