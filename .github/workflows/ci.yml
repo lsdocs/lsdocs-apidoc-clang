@@ -58,14 +58,12 @@ jobs:
           sudo apt-get install -y libtinfo5 libclang-common-11-dev
           pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP" libclang==10.0.1.0
           unzip -q "$RUNNER_TEMP"/libclang-*.whl -d "$RUNNER_TEMP/libclang"
-          # Where libclang looks for its headers: beside itself, in lib.
-          lib=$RUNNER_TEMP/llvm-10/lib
+          # This one looks for its headers in `../lib64`.
+          lib=$RUNNER_TEMP/llvm-10/lib64
           mkdir -p "$lib/clang/10.0.1"
           mv "$(find "$RUNNER_TEMP/libclang" -name libclang.so)" "$lib"
           ln -s "$(echo /usr/lib/llvm-11/lib/clang/*/include)" "$lib/clang/10.0.1/include"
           echo "LIBCLANG_PATH=$lib" >> "$GITHUB_ENV"
-          strings "$lib/libclang.so" | grep -E '^/?lib(64)?/?(clang)?$|^10\.0|^clang version' | sort -u
-          ls "$lib/clang/10.0.1/include" | head -3
       - name: Install libclang ${{ matrix.version }}
         if: matrix.version != '10'
         env:
