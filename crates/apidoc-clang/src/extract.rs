@@ -1284,7 +1284,7 @@ impl Walker<'_> {
             .get_children()
             .iter()
             .filter(|c| c.get_kind() == EntityKind::BaseSpecifier)
-            .filter_map(Entity::get_display_name)
+            .filter_map(base_name)
             .collect();
         if entity.is_definition() {
             self.scoped(entity, &full);
@@ -1637,6 +1637,22 @@ fn declares_concept(entity: &Entity) -> bool {
         }
         braces == 0 && word == "concept"
     })
+}
+
+/// The base class `entity` specifies, as written. Older versions of libclang
+/// name it in full, with its kind: `class geo::Shape` for `Shape`.
+fn base_name(entity: &Entity) -> Option<String> {
+    let name = entity.get_display_name()?;
+    if !["class ", "struct "].iter().any(|k| name.starts_with(k)) {
+        return Some(name);
+    }
+    let tokens = entity.get_range()?.tokenize();
+    let written: String = tokens
+        .iter()
+        .map(|t| t.get_spelling())
+        .filter(|t| !["public", "protected", "private", "virtual"].contains(&t.as_str()))
+        .collect();
+    Some(if written.is_empty() { name } else { written })
 }
 
 /// The linkage a linkage specification names: `C` (`extern "C"`) or
