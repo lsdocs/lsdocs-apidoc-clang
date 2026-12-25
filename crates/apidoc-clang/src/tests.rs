@@ -3,6 +3,7 @@
 //! These load libclang (10 or later), which must be installed.
 
 mod elsewhere;
+mod signature_links;
 mod templates;
 
 use std::path::{Path, PathBuf};

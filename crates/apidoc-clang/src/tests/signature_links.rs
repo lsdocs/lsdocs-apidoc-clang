@@ -1,0 +1,239 @@
+//! The types in signatures, by what they stand for.
+
+use super::*;
+
+/// The links in the signature of the item at `path`: `written -> target`.
+fn linked(items: &[Item], path: &str) -> Vec<String> {
+    linked_in(find(items, path))
+}
+
+fn linked_in(item: &Item) -> Vec<String> {
+    let signature = item.signature.as_ref().unwrap();
+    let text = signature.text.as_deref().unwrap();
+    let of = |at: [u32; 2]| &text[at[0] as usize..at[1] as usize];
+    let links = signature.links.iter();
+    links
+        .map(|l| format!("{} -> {} ({})", of(l.at), l.target.join("::"), l.role))
+        .collect()
+}
+
+/// A header of the system's: its reserved namespaces are nobody's.
+const SYSTEM: &str = "\
+#pragma GCC system_header
+namespace sys { inline namespace __1 { struct text {}; } }
+";
+
+const HEADER: &str = "\
+#include \"geo.hpp\"
+#include \"sys.hpp\"
+#define API __attribute__((visibility(\"default\")))
+#define RESULT geo::Id
+namespace app {
+using geo::Id;
+struct Circle;
+typedef Id Key;
+enum class Mode : unsigned { A };
+
+Id /* why */ make(const Circle &c, geo::Shape::Kind kind, Mode m = Mode::A, int Id = 0);
+API Id *exported();
+RESULT hidden();
+auto later(int n) -> Id;
+
+template <class T, class U = Id> struct Box : geo::Shape, geo::Vec<T> {
+  Id member(Box other);
+  geo::Vec<bool> bits;
+  geo::Vec< Id * > ids;
+  typename geo::Vec<T>::item one(T t) { Circle *local; return {}; }
+  Box(const Box<T, U> &);
+  operator Id() const;
+};
+using Boxes = geo::Vec<Box<Id>>;
+sys::text name(geo::Inline);
+Id table[sizeof(Circle *)];
+Id very_long_function_name_for_wrapping(const Circle &first_parameter, const Circle &second_parameter, Id third);
+template <class T> Id twice(T t);
+}
+";
+
+const GEO: &str = "\
+namespace geo {
+struct Id {};
+struct Shape { enum Kind { X }; };
+template <class T> struct Vec { typedef T item; };
+template <> struct Vec<bool> {};
+inline namespace __v1 { struct Inline {}; }
+}
+";
+
+#[test]
+fn types_are_links() {
+    let dir = Headers::new(
+        "signature-links",
+        &[("a.hpp", HEADER), ("geo.hpp", GEO), ("sys.hpp", SYSTEM)],
+    );
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let links = |path: &str| linked(&found.items, path);
+    let id = "Id -> geo::Id (type)";
+    // The parameter named like the type is no type.
+    assert_eq!(
+        links("app::make"),
+        [
+            id,
+            "Circle -> app::Circle (type)",
+            "Shape -> geo::Shape (type)",
+            "Kind -> geo::Shape::Kind (type)",
+            "Mode -> app::Mode (type)",
+            "Mode -> app::Mode (type)",
+        ]
+    );
+    assert_eq!(links("app::exported"), [id]);
+    // What a macro stands for is not what is written.
+    assert_eq!(links("app::hidden"), [""; 0]);
+    assert_eq!(links("app::later"), [id]);
+    assert_eq!(links("app::Key"), [id]);
+    assert_eq!(
+        links("app::Box"),
+        [
+            id,
+            "Shape -> geo::Shape (type)",
+            "Vec -> geo::Vec<T> (type)",
+        ]
+    );
+    // Of a method's body there is nothing.
+    assert_eq!(links("app::Box::one"), ["Vec -> geo::Vec<T> (type)"]);
+    assert_eq!(links("app::Box::member"), [id, "Box -> app::Box (type)"]);
+    assert_eq!(links("app::Box::bits"), ["Vec -> geo::Vec<bool> (type)"]);
+    assert_eq!(links("app::Box::ids"), ["Vec -> geo::Vec<Id *> (type)", id]);
+    assert_eq!(links("app::Box::operator Id"), [id]);
+    assert_eq!(
+        links("app::Boxes"),
+        [
+            "Vec -> geo::Vec<Box<Id>> (type)",
+            "Box -> app::Box<Id> (type)",
+            id,
+        ]
+    );
+    assert_eq!(
+        links("app::name"),
+        [
+            "text -> sys::text (type)",
+            "Inline -> geo::__v1::Inline (type)"
+        ]
+    );
+    assert_eq!(links("app::table"), [id, "Circle -> app::Circle (type)"]);
+    // Laid out on more lines.
+    assert!(
+        sig(
+            Lang::Cpp,
+            &found.items,
+            "app::very_long_function_name_for_wrapping"
+        )
+        .contains('\n')
+    );
+    assert_eq!(
+        links("app::very_long_function_name_for_wrapping"),
+        [
+            id,
+            "Circle -> app::Circle (type)",
+            "Circle -> app::Circle (type)",
+            id
+        ]
+    );
+    assert_eq!(links("app::twice"), [id]);
+}
+
+#[test]
+fn tags_and_long_values() {
+    let long = "x".repeat(90);
+    let header = format!(
+        "struct point {{ int x; }};\n\
+         typedef struct {{ struct point at; }} pin_t;\n\
+         struct point *find(pin_t *pin, struct unknown *u);\n\
+         struct point *all = (struct point *)\"{long}\" + sizeof(pin_t);\n"
+    );
+    let dir = Headers::new("signature-links-c", &[("a.h", &header)]);
+    let found = dir.extract(json!({"paths": ["a.h"]}));
+    let links = |path: &str| linked(&found.items, path);
+    let point = "point -> point (type)";
+    assert_eq!(
+        links("find"),
+        [point, "pin_t -> pin_t (type)", "unknown -> unknown (type)"]
+    );
+    assert_eq!(links("pin_t"), [""; 0]);
+    assert_eq!(links("pin_t::at"), [point]);
+    // Nothing past where the value is cut.
+    assert_eq!(links("all"), [point, point]);
+    // Cut by less than the dots add.
+    let name = "v".repeat(65);
+    let header = format!("struct Id {{}};\nint {name} = sizeof(Id);\n");
+    let dir = Headers::new("signature-links-cut", &[("a.hpp", &header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    let text = sig(Lang::Cpp, &found.items, &name);
+    assert!(text.ends_with("sizeof(I..."), "{text}");
+    assert_eq!(linked(&found.items, &name), [""; 0]);
+}
+
+#[test]
+fn concepts() {
+    let header = "\
+template <class T> concept Shape = true;
+template <Shape T> void draw(T t);
+template <class T> requires Shape<T> void fill(T t);
+";
+    let dir = Headers::new("signature-links-concepts", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"], "args": ["-std=c++20"]}));
+    let links = |path: &str| linked(&found.items, path);
+    assert_eq!(links("draw"), ["Shape -> Shape (concept)"]);
+    assert_eq!(links("fill"), ["Shape -> Shape<T> (concept)"]);
+}
+
+#[tokio::test]
+async fn placed_types_are_links() {
+    let dir = Headers::new(
+        "signature-links-page",
+        &[
+            ("p.h", "/** C. */\nstruct point { int x; };\n"),
+            (
+                "a.hpp",
+                "#include \"p.h\"\n/** V. */\ntemplate <class T> struct Vec {};\n\
+                 /** B. */\ntemplate <> struct Vec<bool> {};\n\
+                 /** M. */\nVec<bool> make(Vec<int> v, point p, struct Gone *g);\n",
+            ),
+        ],
+    );
+    let page = "\
+```{cpp:auto-function} make
+```
+```{cpp:auto-struct} Vec
+```
+```{cpp:auto-struct} Vec<bool>
+```
+```{c:auto-struct} point
+```
+";
+    let out = build(
+        &dir.0,
+        json!({"paths": ["p.h", "a.hpp"]}),
+        &[("a.md", page)],
+    )
+    .await;
+    let (doc, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let block = doc.descendants().find_map(|n| match n {
+        Node::CodeBlock(b) if b.value.contains("make") => Some(b),
+        _ => None,
+    });
+    let block = block.unwrap();
+    assert_eq!(plain_text(&block.children), block.value);
+    let urls: Vec<String> = block
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            Node::Link(l) => Some(l.url.clone()),
+            Node::PendingReference(r) if r.optional => Some(format!("? {}", r.target)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls, ["#cpp.Vec<bool>", "#cpp.Vec", "#c.point", "? Gone"]);
+}

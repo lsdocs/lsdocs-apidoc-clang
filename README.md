@@ -175,6 +175,14 @@ One without a doc comment is left out, and so are instantiations
 (`template struct Vec<int>;`). A specialization of a function is an overload
 of it.
 
+## Types in signatures
+
+The types and concepts a signature names are links to where they are
+documented: in these headers, or in another project that ext-ref has the
+inventory of. Others stay text. `Vec<bool>` leads to the specialization if
+that is documented, or else to `Vec`. The name of a macro is no link,
+whatever it stands for.
+
 ## Images
 
 `image_root` is the directory of the images the comments name by a relative
@@ -237,7 +245,11 @@ goes for an item with `\private`, and for the text from `\internal` to
   file on its own, with a `language`).
 - A conversion function (`operator bool`) has no auto directive: its
   name holds a space, which a directive's argument cannot.
-- Types in signatures are text, not links.
+- A specialization a signature names (`Vec<bool>`) is found as it is
+  written: `Vec<Id>` is not the documented `Vec<geo::Id>`, and leads to
+  `Vec`.
+- The concepts that constrain a template are links only with a libclang
+  that tells of them: 10 does not.
 - A function with an `auto` parameter has the comment of its declaration in
   the class, not that of its definition outside of it.
 - The executable has no prebuilt release for Linux with musl: a
@@ -246,7 +258,6 @@ goes for an item with `\private`, and for the text from `\internal` to
 
 ## TODO
 
-- [ ] Linked types.
 - [ ] Objective-C (and Objective-C++): libclang parses them too; an
       `objc` domain (classes, protocols, categories, methods by
       selector) would join `c` and `cpp` in the plugin.
