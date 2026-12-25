@@ -50,7 +50,8 @@ jobs:
         run: |
           pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP" libclang==10.0.1.0
           unzip -q "$RUNNER_TEMP"/libclang-*.whl -d "$RUNNER_TEMP/libclang"
-          echo "LIBCLANG_PATH=$RUNNER_TEMP/libclang/clang/native" >> "$GITHUB_ENV"
+          library=$(find "$RUNNER_TEMP/libclang" -name libclang.so)
+          echo "LIBCLANG_PATH=${library:?not in the package}" >> "$GITHUB_ENV"
       - name: Install libclang ${{ matrix.version }}
         if: matrix.version != '10'
         env:
