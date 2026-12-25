@@ -1,9 +1,9 @@
 //! Declarations as written, and the references in Doxygen comments.
 
-use crate::marks::{bare, naming};
-use clang::Entity;
+use crate::marks::{may_name, naming};
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
+use clang::{Entity, EntityKind};
 use lsdocs_apidoc::docstring::{
     closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
 };
@@ -44,9 +44,12 @@ pub(crate) fn in_macro(location: &SourceLocation) -> bool {
 }
 
 /// Where `entity` is written. libclang's range starts in the definition of
-/// a macro that starts the declaration (`API int f(void)`).
+/// a macro that starts the declaration (`API int f(void)`), and it has none
+/// for a function with an `auto` parameter.
 pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
-    let range = entity.get_range()?;
+    let Some(range) = entity.get_range() else {
+        return around_name(entity);
+    };
     let start = range.get_start();
     if !in_macro(&start) {
         return Some(range);
@@ -56,6 +59,130 @@ pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
     let from = used.file?.get_offset_location(used.offset);
     let to = end.file?.get_offset_location(end.offset);
     Some(SourceRange::new(from, to))
+}
+
+/// Where the function `entity` is written, by its name and parameters: from
+/// the end of what is before it to its body or `;`.
+fn around_name<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
+    let name = entity.get_location()?.get_expansion_location();
+    let file = name.file?;
+    let source = file.get_contents()?;
+    let parameters = entity.get_children().into_iter();
+    let last = parameters
+        .filter(|c| c.get_kind() == EntityKind::ParmDecl)
+        .filter_map(|c| Some(c.get_range()?.get_end().get_expansion_location().offset))
+        .fold(name.offset, u32::max);
+    let after = source.get(last as usize..)?;
+    let end = last + u32::try_from(end_of_head(after)).ok()?;
+    let is_directive = |line: u32| {
+        let line = source.lines().nth((line as usize).saturating_sub(1));
+        line.is_some_and(|l| l.trim_start().starts_with('#'))
+    };
+    // What it is in starts before it: no need to read the file from its start.
+    let around = entity.get_lexical_parent().and_then(|parent| {
+        let start = parent.get_range()?.get_start().get_expansion_location();
+        (start.file == Some(file) && start.offset < name.offset).then_some(start.offset)
+    });
+    let around = file.get_offset_location(around.unwrap_or(0));
+    let before = SourceRange::new(around, name_location(entity)?);
+    let tokens = before.tokenize();
+    let mut start = name.offset;
+    let mut depth = 0usize;
+    for token in tokens.iter().rev() {
+        let at = token.get_location().get_expansion_location();
+        if at.offset >= name.offset {
+            continue;
+        }
+        match token.get_spelling().as_str() {
+            ")" | "]" => depth += 1,
+            "(" | "[" => depth = depth.saturating_sub(1),
+            // `:` is that of `public:`.
+            ";" | "{" | "}" | ":" if depth == 0 => break,
+            _ => {}
+        }
+        if token.get_kind() == TokenKind::Comment || is_directive(at.line) {
+            break;
+        }
+        start = at.offset;
+    }
+    Some(SourceRange::new(
+        file.get_offset_location(start),
+        file.get_offset_location(end),
+    ))
+}
+
+/// Where the body or `;` is that ends the declaration `text` is the rest of.
+fn end_of_head(text: &str) -> usize {
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let comment = [("/*", "*/"), ("//", "\n")]
+            .iter()
+            .find(|(start, _)| rest.starts_with(start));
+        if let Some((start, end)) = comment {
+            let inside = &rest[start.len()..];
+            let Some(length) = inside.find(end) else {
+                break;
+            };
+            at += start.len() + length + end.len();
+        } else if matches!(c, ';' | '{') {
+            return at;
+        } else {
+            at += c.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// Where the name of `entity` is.
+fn name_location<'tu>(entity: &Entity<'tu>) -> Option<SourceLocation<'tu>> {
+    let name = entity.get_location()?.get_expansion_location();
+    Some(name.file?.get_offset_location(name.offset))
+}
+
+/// The arguments in angle brackets the declaration of `entity` writes after
+/// its name (`<bool>`), if any: it is a specialization. If nothing seems to
+/// close them (`<1 < 2>`), with what follows.
+pub(crate) fn arguments(entity: &Entity) -> Option<String> {
+    let name = entity.get_location()?.get_expansion_location().offset;
+    let tokens = written(entity)?.tokenize();
+    let mut after = tokens
+        .iter()
+        .filter(|t| t.get_kind() != TokenKind::Comment)
+        .skip_while(|t| t.get_location().get_expansion_location().offset <= name)
+        .map(|t| t.get_spelling())
+        .peekable();
+    after.next_if(|t| t == "<")?;
+    let mut out = String::from("<");
+    let mut angles = 1usize;
+    let mut others = 0usize;
+    for token in after {
+        match token.as_str() {
+            "(" | "[" | "{" => others += 1,
+            ")" | "]" | "}" => others = others.saturating_sub(1),
+            "<" if others == 0 => angles += 1,
+            ">" if others == 0 => angles -= 1,
+            ">>" if others == 0 => angles = angles.saturating_sub(2),
+            _ => {}
+        }
+        out.push(' ');
+        out.push_str(&token);
+        if angles == 0 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Whether the declaration of `entity` starts with `template <`: that of a
+/// template or a specialization, and not of an instantiation.
+pub(crate) fn has_template_head(entity: &Entity) -> bool {
+    let Some(range) = written(entity) else {
+        return false;
+    };
+    let tokens = range.tokenize();
+    let mut words = tokens.iter().map(|t| t.get_spelling());
+    words.next().as_deref() == Some("template") && words.next().as_deref() == Some("<")
 }
 
 /// An entity's declaration as the source writes it, from its first token
@@ -434,8 +561,8 @@ impl<'a> Own<'a> {
                 .filter(|(_, l)| !code.holds(l))
                 .filter_map(|(_, l)| naming(l)?.1.pop())
                 .peekable();
-            let of_other =
-                names.peek().is_some() && name.is_some_and(|name| !names.any(|n| n == bare(name)));
+            let of_other = names.peek().is_some()
+                && name.is_some_and(|name| !names.any(|n| may_name(&n, name)));
             let mut code = Code::default();
             if !of_other && !lines.iter().any(|(_, l)| !code.holds(l) && elsewhere(l)) {
                 own.add(lines);
@@ -1272,6 +1399,45 @@ fn split_punct(word: &str) -> (&str, &str) {
         .saturating_sub(base.matches('(').count());
     let end = base.len() - ends.min(extra);
     (&word[..end], &word[end..])
+}
+
+/// Where the doc comment that ends just before `offset` of `source` is, with
+/// those directly above it, which libclang joins.
+pub(crate) fn comment_before(source: &str, offset: usize) -> Option<(usize, usize)> {
+    let before = |end: usize| -> Option<usize> {
+        let text = source.get(..end)?;
+        let is_doc = |start: usize, markers: [&str; 2]| {
+            markers.iter().any(|m| {
+                let rest = text[start..].strip_prefix(m);
+                rest.is_some_and(|r| !r.starts_with(['<', '/']))
+            })
+        };
+        if let Some(inside) = text.strip_suffix("*/") {
+            // After what the comment before it ends with.
+            let from = inside.rfind("*/").map_or(0, |i| i + 2);
+            let mut starts = inside[from..].match_indices("/*").map(|(i, _)| from + i);
+            return starts.find(|&start| {
+                let line = text[..start].rfind('\n').map_or(0, |i| i + 1);
+                is_doc(start, ["/**", "/*!"]) && !text[line..start].contains("//")
+            });
+        }
+        let line = text.rfind('\n').map_or(0, |i| i + 1);
+        let start = line + indent(&text[line..]);
+        is_doc(start, ["///", "//!"]).then_some(start)
+    };
+    let end = source.get(..offset)?.trim_end().len();
+    let mut start = before(end)?;
+    loop {
+        let above = source[..start].trim_end().len();
+        if source[above..start].matches('\n').count() > 1 {
+            break;
+        }
+        let Some(next) = before(above) else {
+            break;
+        };
+        start = next;
+    }
+    Some((start, end))
 }
 
 /// The doc comment just above line `line` (from 1) of `source`: a block

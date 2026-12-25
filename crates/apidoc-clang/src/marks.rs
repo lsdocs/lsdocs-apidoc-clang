@@ -2,6 +2,7 @@
 //! below them: what a comment documents by name (`\fn`), the lines to leave
 //! out (`\cond`), and those in a group (`@{`).
 
+use lsdocs_apidoc::index::{end_of_arguments, split_name};
 use lsdocs_apidoc::{Item, ItemKind};
 
 use crate::overloads::Written;
@@ -28,6 +29,12 @@ pub(crate) fn bare(name: &str) -> &str {
         return name;
     }
     name.split('<').next().unwrap_or(name)
+}
+
+/// Whether a comment that names `written` may be that of the declaration
+/// `name`: `Vec` names `Vec<bool>` above it, but `Vec<bool>` not `Vec`.
+pub(crate) fn may_name(written: &str, name: &str) -> bool {
+    written == name || written == bare(name)
 }
 
 /// What a header's comments say of its lines.
@@ -84,25 +91,70 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     let name = NAMING.iter().find(|n| **n == name)?;
     let rest = line[1 + name.len()..].trim();
     let path = match *name {
-        "fn" | "var" | "def" | "typedef" => declared(rest),
+        "fn" | "var" | "def" | "typedef" => {
+            let path = declared(rest);
+            with_arguments(rest, &path, *name == "var").unwrap_or(path)
+        }
         _ => {
-            let rest = without_arguments(rest);
-            let mut words = rest.split_whitespace();
-            let first = words.next().unwrap_or_default();
             // `\enum class Color`.
-            let word = match first {
-                "class" | "struct" => words.next().unwrap_or(first),
-                _ => first,
-            };
-            word.to_owned()
+            let keyword = ["class", "struct"].into_iter().find_map(|word| {
+                let rest = rest.strip_prefix(word)?;
+                let name = rest.trim_start();
+                (name.len() < rest.len() && !name.is_empty()).then_some(name)
+            });
+            first_name(keyword.unwrap_or(rest)).to_owned()
         }
     };
-    let path = path
-        .split("::")
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    Some((name, path))
+    Some((name, split_name(&path)))
+}
+
+/// The name `text` starts with, up to a space that is not in its arguments:
+/// `Map<K, V>` of `Map<K, V> map.h`.
+fn first_name(text: &str) -> &str {
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        match c {
+            c if c.is_whitespace() => break,
+            '<' => match end_of_arguments(&text[at..]) {
+                Some(end) => at += end,
+                None => break,
+            },
+            c => at += c.len_utf8(),
+        }
+    }
+    &text[..at]
+}
+
+/// The qualified `name`, which the declaration `text` declares, with the
+/// arguments its scopes have there, and those of its last part if `last`:
+/// `Vec::push` in `void Vec<bool>::push(bool)` is `Vec<bool>::push`.
+fn with_arguments(text: &str, name: &str, last: bool) -> Option<String> {
+    let parts: Vec<&str> = name.split("::").filter(|p| !p.is_empty()).collect();
+    let (first, others) = parts.split_first()?;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(first).find_map(|(at, _)| {
+        if text[..at].ends_with(|c| is_word(c) || c == ':') {
+            return None;
+        }
+        let mut out = (*first).to_owned();
+        let mut rest = &text[at + first.len()..];
+        for part in others.iter().map(Some).chain([None]) {
+            if rest.starts_with('<')
+                && (part.is_some() || last)
+                && let Some(end) = end_of_arguments(rest)
+            {
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
+            }
+            let Some(part) = part else {
+                break;
+            };
+            rest = rest.strip_prefix("::")?.strip_prefix(part)?;
+            out.push_str("::");
+            out.push_str(part);
+        }
+        (!rest.starts_with(is_word)).then_some(out)
+    })
 }
 
 /// What may stand before a macro that takes arguments, or an attribute.
