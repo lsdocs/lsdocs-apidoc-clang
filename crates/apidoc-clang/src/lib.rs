@@ -182,6 +182,12 @@ impl Family for Clang {
         SETTINGS
     }
 
+    /// Which extraction this is: bumped when it finds more in the same
+    /// headers.
+    fn cache_key(&self) -> String {
+        "1".to_owned()
+    }
+
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
         let settings = extract::Settings::read(options)?;
         let found = extract::extract(&settings, root, run)?;

@@ -1268,9 +1268,8 @@ impl Walker<'_> {
                         push(&mut out, item);
                     }
                 }
-                // Kinds the crate does not name; libclang names no kind for
-                // a variable template, nor older versions for a concept.
-                EntityKind::NotImplemented | EntityKind::UnexposedDecl => {
+                // Those of variable templates too.
+                _ if may_be_concept(&child) => {
                     if declares_concept(&child) {
                         if let Some(item) = self.concept(&child, path) {
                             push(&mut out, item);
@@ -1302,10 +1301,10 @@ impl Walker<'_> {
         entity: &Entity,
         kind: ItemKind,
         full: Vec<String>,
-        sig: Option<String>,
+        sig: Option<Signature>,
     ) -> Item {
         let mut item = Item::new(kind, full);
-        item.signature = sig.map(text_signature);
+        item.signature = sig;
         self.set_docs(&mut item, entity);
         item.location = self.location(entity);
         item.visibility = match entity.get_accessibility() {
@@ -1559,7 +1558,7 @@ impl Walker<'_> {
             _ if in_record => ItemKind::Field,
             _ => ItemKind::Variable,
         };
-        let sig = text::declaration(entity, Stop::Whole).map(|s| text::cut(&s));
+        let sig = text::declaration(entity, Stop::Whole).map(text::cut_signature);
         // A constant is a variable to directives and roles.
         let construct = (kind == ItemKind::Constant).then(|| "variable".to_owned());
         let mut item = self.item(entity, kind, full, sig);
@@ -1617,7 +1616,7 @@ impl Walker<'_> {
                 } else {
                     self.record(&declared, path, Some(&name))?
                 };
-                item.signature = text::declaration(entity, Stop::Whole).map(text_signature);
+                item.signature = text::declaration(entity, Stop::Whole);
                 if item.docs.is_none() {
                     self.set_docs(&mut item, entity);
                 }
@@ -1653,7 +1652,7 @@ impl Walker<'_> {
         let line = entity.get_location()?.get_file_location().line;
         let mut full = path.to_vec();
         full.push(name);
-        let mut item = self.item(entity, ItemKind::Macro, full, Some(sig));
+        let mut item = self.item(entity, ItemKind::Macro, full, Some(text_signature(sig)));
         if item.docs.is_none()
             && let Some((raw, first)) = text::comment_above(self.source, line)
         {
@@ -1696,11 +1695,27 @@ fn in_header(entity: &Entity) -> bool {
 }
 
 /// The names of what `entity` is in, and its own.
-fn path_of(entity: &Entity) -> Vec<String> {
+pub(crate) fn path_of(entity: &Entity) -> Vec<String> {
     let mut path = Vec::from_iter(own_name(entity));
-    let mut around = entity.get_semantic_parent();
+    // To C, a type defined in a struct is in the file; here it is in both.
+    let in_c = entity.get_language() == Some(clang::Language::C)
+        && entity.is_definition()
+        && matches!(
+            entity.get_kind(),
+            EntityKind::StructDecl | EntityKind::UnionDecl | EntityKind::EnumDecl
+        )
+        && entity
+            .get_semantic_parent()
+            .is_some_and(|p| p.get_semantic_parent().is_none());
+    let mut around = match in_c {
+        true => entity.get_lexical_parent(),
+        false => entity.get_semantic_parent(),
+    };
     while let Some(parent) = around {
-        around = parent.get_semantic_parent();
+        around = match in_c {
+            true => parent.get_lexical_parent(),
+            false => parent.get_semantic_parent(),
+        };
         // The outermost is the file.
         if around.is_some() {
             path.extend(own_name(&parent));
@@ -1855,9 +1870,18 @@ fn scoped_enum(entity: &Entity) -> Option<&'static str> {
     }
 }
 
+/// Whether `entity` is of a kind the crate does not name: libclang names
+/// none for a variable template, nor older versions for a concept.
+pub(crate) fn may_be_concept(entity: &Entity) -> bool {
+    matches!(
+        entity.get_kind(),
+        EntityKind::NotImplemented | EntityKind::UnexposedDecl
+    )
+}
+
 /// Whether `entity` declares a concept: `concept` is a keyword only that
 /// has, outside of braces (an `export` block may hold one).
-fn declares_concept(entity: &Entity) -> bool {
+pub(crate) fn declares_concept(entity: &Entity) -> bool {
     let Some(range) = text::written(entity) else {
         return false;
     };

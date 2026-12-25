@@ -1,13 +1,17 @@
 //! Declarations as written, and the references in Doxygen comments.
 
+use std::collections::HashMap;
+
+use crate::extract::{declares_concept, may_be_concept, path_of};
 use crate::marks::{may_name, naming};
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
-use clang::{Entity, EntityKind};
+use clang::{Entity, EntityKind, EntityVisitResult};
 use lsdocs_apidoc::docstring::{
     closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
 };
-use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, placeholder};
+use lsdocs_apidoc::index::{end_of_arguments, split_name};
+use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, Signature, SignatureLink, placeholder};
 
 /// Declarations longer than this put each parameter on its own line.
 const MAX_LINE: usize = 100;
@@ -33,6 +37,8 @@ pub(crate) enum Stop {
 struct Piece {
     text: String,
     space: bool,
+    /// Where the token starts in the source; 0 for a body.
+    at: u32,
 }
 
 /// Whether what is at `location` comes from a macro. Its spelling location
@@ -144,8 +150,31 @@ fn name_location<'tu>(entity: &Entity<'tu>) -> Option<SourceLocation<'tu>> {
 /// its name (`<bool>`), if any: it is a specialization. If nothing seems to
 /// close them (`<1 < 2>`), with what follows.
 pub(crate) fn arguments(entity: &Entity) -> Option<String> {
+    let range = written(entity)?;
+    // They seldom go past the head (`<X{}>`), and a body may be long.
+    let head = head(entity, &range);
+    head.and_then(|head| arguments_in(entity, head))
+        .filter(|(_, closed)| *closed)
+        .or_else(|| arguments_in(entity, range))
+        .map(|(arguments, _)| arguments)
+}
+
+/// The part of `range`, where `entity` is written, before its body.
+fn head<'tu>(entity: &Entity<'tu>, range: &SourceRange<'tu>) -> Option<SourceRange<'tu>> {
+    let name = entity.get_location()?.get_expansion_location();
+    let file = name.file?;
+    let source = file.get_contents()?;
+    let length = end_of_head(source.get(name.offset as usize..)?);
+    let end = name.offset + u32::try_from(length).ok()?;
+    (end < range.get_end().get_expansion_location().offset)
+        .then(|| SourceRange::new(range.get_start(), file.get_offset_location(end)))
+}
+
+/// The arguments after the name of `entity` in `range`, and whether they
+/// are closed there.
+fn arguments_in(entity: &Entity, range: SourceRange) -> Option<(String, bool)> {
     let name = entity.get_location()?.get_expansion_location().offset;
-    let tokens = written(entity)?.tokenize();
+    let tokens = range.tokenize();
     let mut after = tokens
         .iter()
         .filter(|t| t.get_kind() != TokenKind::Comment)
@@ -168,10 +197,10 @@ pub(crate) fn arguments(entity: &Entity) -> Option<String> {
         out.push(' ');
         out.push_str(&token);
         if angles == 0 {
-            break;
+            return Some((out, true));
         }
     }
-    Some(out)
+    Some((out, false))
 }
 
 /// Whether the declaration of `entity` starts with `template <`: that of a
@@ -187,8 +216,8 @@ pub(crate) fn has_template_head(entity: &Entity) -> bool {
 
 /// An entity's declaration as the source writes it, from its first token
 /// to where `stop` says, whitespace and comments collapsed; a `template
-/// <...>` head on a line of its own.
-pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
+/// <...>` head on a line of its own. With links to the types it names.
+pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     let tokens = written(entity)?.tokenize();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut depth = 0usize;
@@ -236,6 +265,7 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
                 pieces.push(Piece {
                     text: "{ ... }".into(),
                     space,
+                    at: 0,
                 });
                 last_end = tokens
                     .get(i)
@@ -247,7 +277,11 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
             ":" | "try" if depth == 0 && stop == Stop::Function && params_seen => break,
             _ => {}
         }
-        pieces.push(Piece { text, space });
+        pieces.push(Piece {
+            text,
+            space,
+            at: start,
+        });
         last_end = Some(end);
         i += 1;
     }
@@ -276,6 +310,9 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
             }
         }
     }
+    let mut types = types(entity, last_end.unwrap_or_default());
+    // The types named, by where in `out`.
+    let mut named = Vec::new();
     let mut out = String::new();
     for (j, piece) in pieces.iter().enumerate() {
         if j > 0 && head_end == Some(j - 1) {
@@ -283,9 +320,117 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<String> {
         } else if piece.space && j > 0 {
             out.push(' ');
         }
+        if let Some(link) = types.remove(&piece.at)
+            && link.name == piece.text
+        {
+            named.push((out.len(), link));
+        }
         out.push_str(&piece.text);
     }
-    Some(wrap(&out))
+    let text = wrap(&out);
+    let links = named.into_iter().filter_map(|(at, mut link)| {
+        let end = at + link.name.len();
+        let arguments = &out[end..];
+        if arguments.trim_start().starts_with('<')
+            && let Some(length) = end_of_arguments(arguments.trim_start())
+            && let Some(last) = link.target.last_mut()
+        {
+            let arguments = &arguments.trim_start()[..length];
+            *last = split_name(&format!("{last}{arguments}")).pop()?;
+        }
+        let at = in_layout(&out, &text, at)?;
+        let start = u32::try_from(at).ok()?;
+        let end = u32::try_from(at + link.name.len()).ok()?;
+        Some(SignatureLink {
+            at: [start, end],
+            target: link.target,
+            role: link.role.to_owned(),
+        })
+    });
+    Some(Signature {
+        links: links.collect(),
+        text: Some(text),
+        ..Signature::default()
+    })
+}
+
+/// Where what is at `at` in `text` is in `laid_out`, which differs from it
+/// in whitespace only.
+fn in_layout(text: &str, laid_out: &str, at: usize) -> Option<usize> {
+    let before = text[..at].chars().filter(|c| !c.is_whitespace()).count();
+    let mut written = laid_out.char_indices().filter(|(_, c)| !c.is_whitespace());
+    written.nth(before).map(|(at, _)| at)
+}
+
+/// A type a declaration names.
+struct Named {
+    name: String,
+    /// Its full path, without the arguments written after it.
+    target: Vec<String>,
+    role: &'static str,
+}
+
+/// The types and concepts `entity` names before `end`, by where in the
+/// source. Not its template's parameters.
+fn types(entity: &Entity, end: u32) -> HashMap<u32, Named> {
+    let mut out = HashMap::new();
+    let Some(file) = entity
+        .get_location()
+        .and_then(|l| l.get_expansion_location().file)
+    else {
+        return out;
+    };
+    entity.visit_children(|child, _| {
+        let from = child
+            .get_range()
+            .map(|r| r.get_start().get_expansion_location().offset);
+        // A body, or a member.
+        if from.is_some_and(|from| from >= end) || child.get_kind() == EntityKind::CompoundStmt {
+            return EntityVisitResult::Continue;
+        }
+        if matches!(
+            child.get_kind(),
+            EntityKind::TypeRef | EntityKind::TemplateRef
+        ) && let Some(at) = child.get_location().map(|l| l.get_file_location())
+            && at.file == Some(file)
+            && let Some(named) = child.get_reference().and_then(|r| named(&r))
+        {
+            out.insert(at.offset, named);
+        }
+        EntityVisitResult::Recurse
+    });
+    out
+}
+
+/// `entity`, which a declaration names, if it can be documented.
+fn named(entity: &Entity) -> Option<Named> {
+    if matches!(
+        entity.get_kind(),
+        EntityKind::TemplateTypeParameter
+            | EntityKind::TemplateTemplateParameter
+            | EntityKind::NonTypeTemplateParameter
+    ) {
+        return None;
+    }
+    let name = entity.get_name()?;
+    let mut target = path_of(entity);
+    let last = target.pop()?;
+    // `struct tag` in a function's parameters may be its first mention.
+    let parent = entity.get_semantic_parent();
+    if parent.is_some_and(|p| p.get_result_type().is_some()) {
+        target.pop();
+    }
+    // `std::__1::string` is `std::string` to everybody.
+    if target.first().is_some_and(|first| first == "std") {
+        target.retain(|part| !part.starts_with("__"));
+    }
+    target.push(last);
+    // Which reads all of the declaration: not for each mention of a class.
+    let role = match may_be_concept(entity) && declares_concept(entity) {
+        true => "concept",
+        false => "type",
+    };
+    Some(Named { name, target, role })
 }
 
 /// A function declaration over [`MAX_LINE`] with its parameters one per
@@ -380,6 +525,19 @@ pub(crate) fn macro_definition(entity: &Entity) -> Option<String> {
         out = format!("{cut} ...");
     }
     Some(out)
+}
+
+/// `signature`, its text cut as [`cut`] does.
+pub(crate) fn cut_signature(mut signature: Signature) -> Signature {
+    if let Some(text) = &mut signature.text {
+        let shown = cut(text);
+        if shown != *text {
+            let end = shown.len() - "...".len();
+            signature.links.retain(|link| link.at[1] as usize <= end);
+            *text = shown;
+        }
+    }
+    signature
 }
 
 /// `value`, cut to [`MAX_VALUE`] characters.
