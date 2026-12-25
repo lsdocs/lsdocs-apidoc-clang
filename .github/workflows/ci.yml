@@ -72,6 +72,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "libclang1-$VERSION"
           echo "LIBCLANG_PATH=/usr/lib/llvm-$VERSION/lib" >> "$GITHUB_ENV"
+      - if: matrix.version == '10'
+        run: |
+          sudo apt-get install -y strace
+          cargo test --locked --lib --no-run
+          strace -f -s 300 -e trace=file cargo test --locked --lib extracts_c 2>&1 | grep -E 'TRACE|stddef|/clang/|readlink' | grep -v '/rustc\|\.rs"\|registry' | sort | uniq -c | sort -rn | cut -c1-300 | head -60
       - run: cargo test --workspace --locked --no-fail-fast
 
   # Each crate on its own rust-version (nur msrv installs the toolchains).
