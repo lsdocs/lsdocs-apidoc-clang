@@ -36,8 +36,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["10", "22"]
-    runs-on: ubuntu-latest
+        include:
+          # It needs libtinfo5, which later releases of Ubuntu do not have.
+          - version: "10"
+            os: ubuntu-22.04
+          - version: "22"
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     steps:
@@ -48,6 +53,8 @@ jobs:
       - name: Install libclang 10
         if: matrix.version == '10'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5
           pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP" libclang==10.0.1.0
           unzip -q "$RUNNER_TEMP"/libclang-*.whl -d "$RUNNER_TEMP/libclang"
           library=$(find "$RUNNER_TEMP/libclang" -name libclang.so)
