@@ -330,8 +330,6 @@ goes for an item with `\private`, and for the text from `\internal` to
   (or the defaults) maps are documented: files with no extension cannot
   be, and an entry's `language` does not add unmapped ones (list such a
   file on its own, with a `language`).
-- A conversion function (`operator bool`) has no auto directive: its
-  name holds a space, which a directive's argument cannot.
 - A specialization a signature names (`Vec<bool>`) is found as it is
   written: `Vec<Id>` is not the documented `Vec<geo::Id>`, and leads to
   `Vec`, or to a `Vec<Id>` whose `Id` is another one.
