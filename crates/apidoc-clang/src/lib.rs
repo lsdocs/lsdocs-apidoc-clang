@@ -1,5 +1,5 @@
-//! The first-party plugin documenting C and C++ APIs from their headers,
-//! with libclang.
+//! The first-party plugin documenting C, C++ and Objective-C APIs from
+//! their headers, with libclang.
 //!
 //! libclang is loaded when the plugin runs, not linked: building lsdocs
 //! needs no LLVM, using this plugin needs libclang 10 or later installed
@@ -7,8 +7,8 @@
 //! `args` given: include directories, defines), so types and templates
 //! are clang's; nothing is compiled or run.
 //!
-//! One plugin, `apidoc-clang`, for both languages, each with its domain
-//! as Sphinx has it (`c` and `cpp`):
+//! One plugin, `apidoc-clang`, for these languages, each with its domain:
+//! `c` and `cpp`, as Sphinx has them, and `obj-c`:
 //!
 //! ```toml
 //! [[plugins]]
@@ -37,7 +37,8 @@
 //!   header is named from the outermost entry holding it, and a nested
 //!   directory is no include directory of its own.
 //! - **A header's language** is the one its extension maps to: `.h` is
-//!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++.
+//!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++. None is
+//!   Objective-C (`obj-c`) unless a setting says so.
 //!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
 //!   project whose headers are `.h`); a `paths` entry's `language` wins
 //!   over it. In a directory, only files whose extension is mapped are
@@ -48,8 +49,9 @@
 //!   extension is mapped or its entry names a `language`; else it is
 //!   skipped, with a warning.
 //!   Each header is parsed once, in its language (`-x c
-//!   -std=c17` or `-x c++ -std=c++20`, then `args`, then `c_args` or
-//!   `cpp_args`), and its items are that language's domain's.
+//!   -std=c17`, `-x c++ -std=c++20` or `-x objective-c`, then `args`, then
+//!   `c_args`, `cpp_args` or `obj_c_args`), and its items are that
+//!   language's domain's.
 //! - **Names** carry no header: C has one global namespace and C++
 //!   qualifies names by namespaces and classes only, so `add` declared in
 //!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
@@ -59,6 +61,11 @@
 //!   `extern "C++"` block's items) is documented as a `cpp` item and is
 //!   also `c`'s, by its unqualified name, at the same place, so `c` roles
 //!   and other projects' C references find it.
+//! - **Objective-C:** a method is named by its class and selector,
+//!   `Shape.drawIn:at:`, which may be written `-[Shape drawIn:at:]` too.
+//!   What is C in such a header is documented as `obj-c`'s, and is also
+//!   `c`'s. Without Apple's headers, a small stand-in for them is parsed
+//!   first, and a warning says which were not found.
 //! - **Constructs:** methods, constructors, destructors and conversion
 //!   functions are `function`s to directives and roles
 //!   (`cpp:auto-function`, `cpp:func`), constants `variable`s, and an
@@ -110,14 +117,23 @@
 //!   (with their auto directives), and `cpp:current-namespace`, which
 //!   sets the current namespace; C's roles, plus `cpp:class`,
 //!   `cpp:concept` and `cpp:any`. Its references fall back to `c`.
+//! - **The `obj-c` domain** (or `obj-cpp`): C's directives and roles, plus
+//!   `obj-c:class`, `obj-c:protocol`, `obj-c:method`,
+//!   `obj-c:class-method`, `obj-c:property` and `obj-c:ivar` (with their
+//!   auto directives), and the roles `obj-c:class`, `obj-c:protocol`,
+//!   `obj-c:meth`, `obj-c:instance-meth`, `obj-c:class-meth`,
+//!   `obj-c:prop` and `obj-c:ivar`. Its references fall back to `c`, then
+//!   `cpp`, and those of `cpp` to it.
 //!
 //! The plugin writes no pages: pages place its items with the
 //! `auto-*` directives.
 //!
 //! Settings: `paths` (required), `args` (compiler arguments for every
-//! header), `c_args` and `cpp_args` (for one language's), `extensions`,
+//! header), `c_args`, `cpp_args` and `obj_c_args` (for one language's),
+//! `extensions`,
 //! and those of the framework (`private`, `doc_format`, `doc_style`,
-//! `groups`, `auto_directive_defaults`, and `primary`, which names `c` or `cpp`).
+//! `groups`, `auto_directive_defaults`, and `primary`, which names `c`, `cpp`
+//! or `obj-c`).
 
 mod extract;
 mod marks;

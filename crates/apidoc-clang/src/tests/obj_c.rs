@@ -952,3 +952,120 @@ fn a_missing_quoted_include_is_an_error() {
     assert!(messages[0].starts_with("a.h:1: 'Mine.h'"), "{messages:?}");
     find(&found.items, "P");
 }
+
+/// The macros left out of C's declarations may be names in others.
+#[test]
+fn names_like_macros() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface MY_BASE : NSObject
+@end
+@interface MY_CLASS : MY_BASE
+@property int MY_SIZE;
+@end
+extern int MY_COUNT NS_SWIFT_NAME(count);
+int f(int MY_A) NS_SWIFT_NAME(g(a:)) API_AVAILABLE(ios(13.0));
+enum { ONE_A = 1, TWO_B = ONE_A };
+#define MY_ALIAS NS_ENUM
+";
+    let (_dir, found) = read("obj-c-like-macros", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let items = found.items[0].members.iter().flat_map(Item::walk);
+    let shown: Vec<String> = items.map(|i| Lang::ObjC.signature(i)).collect();
+    assert_eq!(
+        shown,
+        [
+            "#define MY_ALIAS NS_ENUM",
+            "@interface MY_BASE : NSObject",
+            "@interface MY_CLASS : MY_BASE",
+            "@property int MY_SIZE",
+            "extern int MY_COUNT",
+            "int f(int MY_A)",
+            "ONE_A = 1",
+            "TWO_B = ONE_A",
+        ]
+    );
+}
+
+/// The sample, on generated pages: one for the class and the protocol each.
+#[tokio::test]
+async fn sample_pages() {
+    let settings = |split: &str| {
+        json!({
+            "paths": ["include-obj-c"],
+            "extensions": {"h": "obj-c"},
+            "pages": {"root": "api", "split": split},
+            "auto_directive_defaults": {"with-summary": true},
+        })
+    };
+    let out = build(&root(), settings("item"), &[]).await;
+    for (doc, _) in &out.documents {
+        assert!(!doc.source.contains(':'), "{}", doc.source);
+    }
+    let out = build(&root(), settings("class"), &[]).await;
+    let page = |name: &str| {
+        let sources: Vec<&str> = out.documents.iter().map(|(d, _)| &*d.source).collect();
+        let found = out.documents.iter().find(|(d, _)| d.source == name);
+        &found
+            .unwrap_or_else(|| panic!("no {name} in {sources:?}"))
+            .0
+    };
+    let class = plain_text(&page("api/obj-c/Turtle.h/Turtle.md").children);
+    for part in ["Methods", "Class methods", "Properties", "walk:turn:"] {
+        assert!(class.contains(part), "no {part}: {class}");
+    }
+    assert!(!class.contains("_angle"), "{class}");
+    let class = links(&page("api/obj-c/Turtle.h/Turtle.md").children);
+    assert!(
+        class.contains(&"walk:turn: -> #obj-c.Turtle.walk:turn:".to_owned()),
+        "{class:#?}"
+    );
+    let protocol = plain_text(&page("api/obj-c/Turtle.h/TurtleDelegate.md").children);
+    assert!(protocol.contains("didMoveBy:"), "{protocol}");
+    let problems: Vec<&str> = out
+        .documents
+        .iter()
+        .flat_map(|(_, d)| d)
+        .chain(&out.project_diagnostics)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("<Foundation/Foundation.h>"),
+        "{problems:?}"
+    );
+}
+
+/// Items of one name are on pages of their own.
+#[tokio::test]
+async fn pages_of_one_name() {
+    let (dir, _) = read("obj-c-one-page", &[("a.h", NAMES)]);
+    for split in ["class", "item"] {
+        let mut settings = settings(&dir);
+        settings["pages"] = json!({"root": "api", "split": split});
+        let out = build(&dir.0, settings, &[]).await;
+        let mut sources: Vec<String> = Vec::new();
+        for (doc, problems) in &out.documents {
+            assert!(problems.is_empty(), "{}: {problems:?}", doc.source);
+            sources.push(doc.source.to_lowercase());
+        }
+        assert!(out.project_diagnostics.is_empty(), "{sources:?}");
+        let count = sources.len();
+        sources.sort();
+        sources.dedup();
+        assert_eq!(sources.len(), count, "{sources:?}");
+        let targets = targets(&out);
+        for item in [
+            "protocol Shape",
+            "class Shape",
+            "method Shape.only",
+            "property Shape.count",
+            "method Shape.count",
+            "class-method Shape.count",
+        ] {
+            let item = format!("obj-c {item} -> ");
+            let of = targets.iter().filter(|t| t.starts_with(&item));
+            assert_eq!(of.count(), 1, "{split} {item}: {targets:#?}");
+        }
+    }
+}

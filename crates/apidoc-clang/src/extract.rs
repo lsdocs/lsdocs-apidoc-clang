@@ -1460,6 +1460,10 @@ impl Walker<'_> {
         if self.lang == Lang::ObjC
             && item.kind != ItemKind::Macro
             && let Some(signature) = &mut item.signature
+            && signature
+                .text
+                .as_ref()
+                .is_some_and(|t| !t.starts_with(['@', '-', '+']))
         {
             crate::obj_c::without_macros(signature, &name);
         }
