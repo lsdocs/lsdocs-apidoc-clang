@@ -106,6 +106,14 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     if let Some(path) = obj_c::named(rest, *name == "fn") {
         return Some((name, split_name(&path)));
     }
+    // `Shape (Area)`.
+    if *name == "category"
+        && let Some((class, rest)) = rest.split_once('(')
+        && let Some((category, _)) = rest.split_once(')')
+    {
+        let path = format!("{}({})", class.trim(), category.trim());
+        return Some((name, vec![path]));
+    }
     let path = match *name {
         "fn" | "var" | "def" | "typedef" | "property" => {
             let path = declared(rest);
