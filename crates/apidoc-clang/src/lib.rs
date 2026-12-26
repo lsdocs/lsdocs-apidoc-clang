@@ -64,8 +64,11 @@
 //! - **Objective-C:** a method is named by its class and selector,
 //!   `Shape.drawIn:at:`, which may be written `-[Shape drawIn:at:]` too.
 //!   What is C in such a header is documented as `obj-c`'s, and is also
-//!   `c`'s. Without Apple's headers, a small stand-in for them is parsed
-//!   first, and a warning says which were not found.
+//!   `c`'s. A category is an item, `Shape(Area)`, whose methods are its
+//!   class's; a class extension is part of its class. A member without a
+//!   comment has that of what it overrides. Without Apple's headers, a
+//!   small stand-in for them is parsed first, and a warning says which were
+//!   not found.
 //! - **Constructs:** methods, constructors, destructors and conversion
 //!   functions are `function`s to directives and roles
 //!   (`cpp:auto-function`, `cpp:func`), constants `variable`s, and an
@@ -118,9 +121,9 @@
 //!   sets the current namespace; C's roles, plus `cpp:class`,
 //!   `cpp:concept` and `cpp:any`. Its references fall back to `c`.
 //! - **The `obj-c` domain** (or `obj-cpp`): C's directives and roles, plus
-//!   `obj-c:class`, `obj-c:protocol`, `obj-c:method`,
+//!   `obj-c:class`, `obj-c:protocol`, `obj-c:category`, `obj-c:method`,
 //!   `obj-c:class-method`, `obj-c:property` and `obj-c:ivar` (with their
-//!   auto directives), and the roles `obj-c:class`, `obj-c:protocol`,
+//!   auto directives), and the roles `obj-c:class`, `obj-c:protocol`, `obj-c:category`,
 //!   `obj-c:meth`, `obj-c:instance-meth`, `obj-c:class-meth`,
 //!   `obj-c:prop` and `obj-c:ivar`. Its references fall back to `c`, then
 //!   `cpp`, and those of `cpp` to it.
@@ -196,7 +199,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "2".to_owned()
+        "3".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {

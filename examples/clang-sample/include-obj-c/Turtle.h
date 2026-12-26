@@ -77,6 +77,17 @@ typedef void (^TurtleStep)(Turtle *turtle, CGFloat distance);
 
 @end
 
+/// Turtles that measure. See \ref Turtle(Distance).
+@interface Turtle (Distance)
+
+/// How far it is from where it started.
+- (CGFloat)distanceFromStart;
+
+/// How far it has walked.
+- (CGFloat)walked API_DEPRECATED("Use the distance itself.", ios(12.0, 13.0));
+
+@end
+
 /// Draws the line `turtle` has walked.
 FOUNDATION_EXPORT void TurtleDraw(Turtle *turtle) NS_SWIFT_NAME(Turtle.draw(self:));
 

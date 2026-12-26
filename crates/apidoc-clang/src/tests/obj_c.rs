@@ -1026,6 +1026,9 @@ async fn sample_pages() {
         class.contains(&"walk:turn: -> #obj-c.Turtle.walk:turn:".to_owned()),
         "{class:#?}"
     );
+    let category = plain_text(&page("api/obj-c/Turtle.h/Turtle(Distance).md").children);
+    assert!(category.contains("distanceFromStart"), "{category}");
+    assert!(category.contains("Use the distance itself."), "{category}");
     let protocol = plain_text(&page("api/obj-c/Turtle.h/TurtleDelegate.md").children);
     assert!(protocol.contains("didMoveBy:"), "{protocol}");
     let problems: Vec<&str> = out
@@ -1445,7 +1448,7 @@ async fn a_class_lists_its_categories() {
     assert_eq!(last[1].split(" -> ").nth(1), last[2].split(" -> ").nth(1));
     let page = &out.documents[0].0.children;
     let text = plain_text(page);
-    let listed = text.find("Categories").expect("a list");
+    let listed = text.find("Categories").unwrap();
     assert!(
         text[listed..].starts_with("CategoriesShape(Area)Shape(Color)"),
         "{text}"

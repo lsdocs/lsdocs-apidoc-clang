@@ -41,6 +41,7 @@ another name for it.
 |---|---|---|
 | `obj-c:class` | `obj-c:auto-class` | `obj-c:class` |
 | `obj-c:protocol` | `obj-c:auto-protocol` | `obj-c:protocol` |
+| `obj-c:category` | `obj-c:auto-category` | `obj-c:category` |
 | `obj-c:method` | `obj-c:auto-method` | `obj-c:meth`, `obj-c:instance-meth` |
 | `obj-c:class-method` | `obj-c:auto-class-method` | `obj-c:meth`, `obj-c:class-meth` |
 | `obj-c:property` | `obj-c:auto-property` | `obj-c:prop` |
@@ -57,8 +58,8 @@ the same one, in roles, directives, settings and comments:
 
 - If a class has both `+count` and `-count`, `obj-c:meth` leads to the one declared
   first; the other two roles take one kind only.
-- In comments, `-[Shape drawIn:at:]` is a link without a command. `\protocol` and
-  `\property` name what a comment documents, like `\class` and `\fn`.
+- In comments, `-[Shape drawIn:at:]` is a link without a command. `\protocol`,
+  `\category` and `\property` name what a comment documents, like `\class` and `\fn`.
 - Functions, enums and other C in such a header are items of `obj-c`, and roles of
   `c` find them too.
 - Signatures show no attributes after the name, nor macros named in capitals
@@ -68,6 +69,15 @@ the same one, in roles, directives, settings and comments:
 - A reference to a class and a protocol of one name leads to the class;
   `obj-c:protocol` leads to the protocol.
 - Methods that a macro of the project's own declares are not documented.
+- A category is an item of its own, `Shape(Area)`, that its class lists. Its methods
+  are named as the class's: `Shape.area`. One the class declares too is only there.
+- The members of a class extension (`@interface Shape ()`) are the class's. If the
+  class is not documented, neither are they.
+- A method or property without a comment has that of the same one in a class its
+  class is based on, or else in a protocol.
+- What an attribute or a macro such as `API_DEPRECATED("Use b.", ...)` deprecates is
+  marked so, with the reason.
+- `@abstract` and `@discussion` are read as `@brief` and `@details`.
 
 Apple's headers need not be there. Without them the plugin puts in a small stand-in
 for the common macros and types (`NS_ENUM`, `NSString`), and warns once of the
@@ -312,5 +322,4 @@ goes for an item with `\private`, and for the text from `\internal` to
 
 ## TODO
 
-- [ ] Objective-C: categories and class extensions, which are left out, the
-      comments of overridden methods, and Objective-C++ headers.
+- [ ] Objective-C++ headers.
