@@ -330,6 +330,13 @@ impl Language for Lang {
             None => as_written(declared_name(signature)?),
         };
         let mut path = scope.to_vec();
+        // What is in a category is its class's.
+        if *self == Lang::ObjC
+            && let Some(last) = path.last_mut()
+            && let Some((class, _)) = obj_c::category(last)
+        {
+            *last = class.to_owned();
+        }
         path.extend(split_name(&name));
         let mut item = Item::new(construct.kind.clone(), path);
         item.construct = Some(construct.name.clone());

@@ -2,24 +2,132 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use clang::{Entity, EntityKind, TranslationUnit};
+use clang::{Availability, Entity, EntityKind, TranslationUnit};
 use lsdocs_apidoc::{DocNode, Item, ItemKind, Signature, Visibility};
 
 use lsdocs_apidoc::index::split_name;
 
-use super::{Walker, in_header};
-use crate::obj_c;
+use super::{Lists, Walker, add_lists, in_header};
+use crate::obj_c::{self, End};
 use crate::text;
 
 /// The mark (in [`Item::extra`]) of an item that is C's too.
 pub(crate) const IN_C: &str = "in_c";
+
+/// The construct of a class extension, until [`settle`] has its members.
+const EXTENSION: &str = "extension";
+
+/// The name of the category or class extension `entity`: `Shape(Area)`,
+/// `Shape()`. As written: clang has no class it does not know.
+pub(super) fn category_name(entity: &Entity) -> Option<String> {
+    let start = text::written(entity)?.get_start().get_expansion_location();
+    let source = start.file?.get_contents()?;
+    let (_, name) = obj_c::begins(source.get(start.offset as usize..)?)?;
+    Some(name)
+}
+
+/// Gives each class of `headers` the members of its extensions, whatever
+/// header they are in, and leaves out what a category declares again.
+pub(super) fn settle(headers: &mut [Item]) {
+    type Key = (Option<String>, Vec<String>);
+    let is = |item: &Item, construct: &str| item.construct.as_deref() == Some(construct);
+    let key = |item: &Item| -> Key { (item.construct.clone(), item.path.clone()) };
+    let mut extensions = Vec::new();
+    for header in headers.iter_mut() {
+        extensions.extend(header.members.extract_if(.., |i| is(i, EXTENSION)));
+    }
+    for extension in extensions {
+        let mut classes = headers.iter_mut().flat_map(|h| &mut h.members);
+        let class = classes.find(|i| is(i, "class") && i.path == extension.path);
+        let Some(class) = class else {
+            continue;
+        };
+        for mut member in extension.members {
+            // A property may be `readwrite` here.
+            if class.members.iter().any(|m| key(m) == key(&member)) {
+                continue;
+            }
+            if extension.visibility == Visibility::Private {
+                member.visibility = Visibility::Private;
+            }
+            class.members.push(member);
+        }
+    }
+    let all = || headers.iter().flat_map(|h| &h.members);
+    let classes = all().filter(|i| is(i, "class"));
+    let mut known: HashSet<Key> = classes.flat_map(|c| &c.members).map(key).collect();
+    for item in headers.iter_mut().flat_map(|h| &mut h.members) {
+        if is(item, "category") {
+            item.members.retain(|m| known.insert(key(m)));
+        }
+    }
+}
+
+/// Lists the categories of each class of `headers` below its doc comment,
+/// hidden ones only if `private`.
+pub(super) fn list_categories(headers: &mut [Item], private: bool) {
+    let mut lists = Lists::new();
+    for item in headers.iter().flat_map(|h| &h.members) {
+        if item.construct.as_deref() == Some("category")
+            && (private || item.visibility != Visibility::Private)
+            && let Some((class, _)) = obj_c::category(item.name())
+        {
+            let list = lists.entry(vec![class.to_owned()]).or_default();
+            list.push(item.name().to_owned());
+        }
+    }
+    for item in headers.iter_mut().flat_map(|h| &mut h.members) {
+        if item.construct.as_deref() == Some("class") {
+            let of = |name| DocNode::Role {
+                domain: "obj-c".to_owned(),
+                role: "category".to_owned(),
+                target: name,
+                title: None,
+            };
+            add_lists(std::slice::from_mut(item), "Categories", &mut lists, &of);
+        }
+    }
+}
+
+/// What is declared as `member` is in the classes and protocols that
+/// `scope`, a class, category or protocol, takes from: classes first, then
+/// protocols, of each the nearest first.
+fn declared_before<'tu>(scope: &Entity<'tu>, member: &Entity) -> Vec<Entity<'tu>> {
+    let bases = |scope: &Entity<'tu>, are_protocols: bool| -> Vec<Entity<'tu>> {
+        let children = scope.get_children().into_iter();
+        let bases = children.filter(|c| match c.get_kind() {
+            EntityKind::ObjCClassRef | EntityKind::ObjCSuperClassRef => !are_protocols,
+            EntityKind::ObjCProtocolRef => are_protocols,
+            _ => false,
+        });
+        bases
+            .filter_map(|c| c.get_definition().or_else(|| c.get_reference()))
+            .collect()
+    };
+    let mut scopes = vec![*scope];
+    for are_protocols in [false, true] {
+        let mut at = 0;
+        while let Some(scope) = scopes.get(at).copied() {
+            at += 1;
+            for base in bases(&scope, are_protocols) {
+                if !scopes.contains(&base) {
+                    scopes.push(base);
+                }
+            }
+        }
+    }
+    let members = scopes.iter().skip(1).flat_map(Entity::get_children);
+    members
+        .filter(|c| c.get_kind() == member.get_kind() && c.get_name() == member.get_name())
+        .collect()
+}
 
 /// Marks what is C of `items`, with its members.
 pub(super) fn mark_c(items: &mut [Item]) {
     for item in items {
         let own = matches!(
             item.construct.as_deref(),
-            Some("class" | "protocol" | "category")
+            Some("class" | "protocol" | "category" | EXTENSION)
         );
         if !own {
             item.extra.insert(IN_C.to_owned(), "yes".to_owned());
@@ -46,22 +154,55 @@ pub(super) fn classes_first(items: &mut Vec<Item>) {
 }
 
 /// Makes the references in comments that say which of a class's and an
-/// instance's method they mean (`+[Shape count]`) lead to that.
-pub(super) fn refer_by_sign(items: &mut [Item]) {
-    let methods: HashSet<(ItemKind, Vec<String>)> = items
+/// instance's method they mean (`+[Shape count]`) lead to that, and those
+/// to a category (`\ref Shape(Area)`) not to its class.
+pub(super) fn refer_exactly(items: &mut [Item]) {
+    let all = items.iter().flat_map(Item::walk);
+    let categories: HashSet<String> = all
+        .filter(|i| i.construct.as_deref() == Some("category"))
+        .map(|i| i.name().to_owned())
+        .collect();
+    let methods: Methods = items
         .iter()
         .flat_map(Item::walk)
         .filter(|i| matches!(i.construct.as_deref(), Some("method" | "class-method")))
         .map(|i| (i.kind.clone(), i.path.clone()))
         .collect();
-    if !methods.is_empty() {
-        refer(items, &methods);
+    if !(methods.is_empty() && categories.is_empty()) {
+        refer(items, &methods, &categories);
     }
 }
 
-fn refer(items: &mut [Item], methods: &HashSet<(ItemKind, Vec<String>)>) {
+/// Methods, by whether they are a class's, and their paths.
+type Methods = HashSet<(ItemKind, Vec<String>)>;
+
+/// The name in the reference `original`, up to a parenthesis that ends it:
+/// `Shape(Area)` in `\ref Shape(Area) "the area"`.
+fn referred(original: &str) -> Option<&str> {
+    let name = match original.strip_prefix('#') {
+        Some(name) => name,
+        None => original.split_once(' ')?.1,
+    };
+    Some(&name[..=name.find(')')?])
+}
+
+fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
     for item in items {
         for recorded in &mut item.docs_nodes {
+            if let DocNode::Role {
+                role,
+                target,
+                title,
+                ..
+            } = &mut recorded.node
+                && let Some(name) = referred(&recorded.original)
+                && categories.contains(name)
+            {
+                "category".clone_into(role);
+                name.clone_into(target);
+                title.take_if(|title| title == name);
+                continue;
+            }
             let (domain, target, title) = match &recorded.node {
                 DocNode::Role {
                     domain,
@@ -88,7 +229,7 @@ fn refer(items: &mut [Item], methods: &HashSet<(ItemKind, Vec<String>)>) {
                 };
             }
         }
-        refer(&mut item.members, methods);
+        refer(&mut item.members, methods, categories);
     }
 }
 
@@ -126,21 +267,33 @@ fn place(entity: &Entity) -> Option<(usize, usize)> {
 }
 
 impl Walker<'_> {
-    /// The class or protocol `entity`.
+    /// The class, protocol or category `entity`.
     pub(super) fn obj_c(&mut self, entity: &Entity, path: &[String]) -> Option<Item> {
-        let mut full = path.to_vec();
-        full.push(entity.get_name()?);
+        // An attribute may be before it.
+        let begins = place(entity).and_then(|(from, _)| {
+            let (at, name) = obj_c::begins(self.active.get(from..)?)?;
+            Some((from + at, name))
+        });
+        let start = begins.as_ref().map(|(at, _)| *at);
+        let (kind, construct, name) = match entity.get_kind() {
+            EntityKind::ObjCProtocolDecl => (ItemKind::Interface, "protocol", entity.get_name()?),
+            EntityKind::ObjCCategoryDecl => match begins?.1 {
+                name if name.ends_with("()") => (ItemKind::Class, EXTENSION, name),
+                name => (ItemKind::Class, "category", name),
+            },
+            _ => (ItemKind::Class, "class", entity.get_name()?),
+        };
         if self.seen(entity) {
             return None;
         }
-        let (kind, construct) = match entity.get_kind() {
-            EntityKind::ObjCProtocolDecl => (ItemKind::Interface, "protocol"),
-            _ => (ItemKind::Class, "class"),
-        };
-        // An attribute may be before it.
-        let start = place(entity).and_then(|(start, _)| {
-            let text = self.active.get(start..)?;
-            Some(start + text.find('@')?)
+        // What is in a category is its class's.
+        let class = obj_c::category(&name).map_or(name.as_str(), |(class, _)| class);
+        let mut members_of = path.to_vec();
+        members_of.push(class.to_owned());
+        let mut full = path.to_vec();
+        full.push(match construct {
+            EXTENSION => class.to_owned(),
+            _ => name.clone(),
         });
         let signature = start.and_then(|at| obj_c::signature(entity, &self.active, at));
         let mut item = self.item(entity, kind, full.clone(), signature);
@@ -154,20 +307,21 @@ impl Walker<'_> {
         };
         let bases = children.iter().filter(is_base);
         item.bases = bases.filter_map(Entity::get_name).collect();
-        self.scoped(entity, &full);
+        self.scoped(entity, &members_of);
         let visibilities = start
             .and_then(|at| Some((at, self.active.get(at..)?)))
             .map(|(at, text)| (at, obj_c::visibilities(text)))
             .unwrap_or_default();
-        item.members = self.obj_c_members(&children, &full, &visibilities);
+        item.members = self.obj_c_members(entity, &children, &members_of, &visibilities);
         super::ungroup(&mut item.members, &item.groups);
         Some(item)
     }
 
-    /// The members among `children` of the class or protocol at `path`,
+    /// The members among `children` of `scope`, named as those of `path`,
     /// whose [`obj_c::visibilities`] are counted from an offset.
     fn obj_c_members(
         &mut self,
+        scope: &Entity,
         children: &[Entity],
         path: &[String],
         visibilities: &(usize, Vec<(usize, Visibility)>),
@@ -214,7 +368,8 @@ impl Walker<'_> {
             let Some(name) = child.get_name() else {
                 continue;
             };
-            if self.seen(child) {
+            // The class itself may come later: see `settle`.
+            if scope.get_kind() != EntityKind::ObjCCategoryDecl && self.seen(child) {
                 continue;
             }
             let mut full = path.to_vec();
@@ -222,9 +377,58 @@ impl Walker<'_> {
             let signature = obj_c::signature(child, &self.active, start);
             let mut item = self.item(child, kind, full, signature);
             item.construct = Some(construct.to_owned());
+            if item.docs.is_none() {
+                self.inherit(&mut item, declared_before(scope, child).into_iter());
+            }
             out.push(item);
         }
         out
+    }
+
+    /// Why `entity` is deprecated by an attribute, if it is: empty if that
+    /// does not say.
+    pub(super) fn deprecated(&self, entity: &Entity) -> Option<String> {
+        let kind = entity.get_kind();
+        // clang says it of all in an enum that is.
+        if kind == EntityKind::EnumConstantDecl
+            && !entity.get_children().iter().any(|c| c.is_attribute())
+        {
+            return None;
+        }
+        // `API_TO_BE_DEPRECATED` is version 100000.
+        let platforms = entity.get_platform_availability().unwrap_or_default();
+        let on_some = platforms
+            .iter()
+            .find(|p| p.deprecated.is_some_and(|version| version.x < 100_000));
+        if on_some.is_none() && entity.get_availability() != Availability::Deprecated {
+            return None;
+        }
+        let message = on_some.and_then(|p| p.message.clone());
+        let message = message.filter(|m| !m.is_empty()).or_else(|| {
+            let (start, _) = place(entity)?;
+            let text = self.active.get(start..)?;
+            let (text, end) = match kind {
+                EntityKind::ObjCInterfaceDecl
+                | EntityKind::ObjCProtocolDecl
+                | EntityKind::ObjCCategoryDecl => {
+                    (text.get(..obj_c::begins(text)?.0)?, End::Semicolon)
+                }
+                EntityKind::EnumConstantDecl => (text, End::Comma),
+                EntityKind::FunctionDecl => (text, End::Body),
+                _ => (text, End::Semicolon),
+            };
+            let after = obj_c::why_deprecated(text, end);
+            after.or_else(|| {
+                // It may be before the declaration, a few lines at most.
+                let lines = self.active[..start].rmatch_indices('\n');
+                let from = lines.map(|(at, _)| at).nth(20).unwrap_or(0);
+                obj_c::why_deprecated(
+                    obj_c::unended(self.active.get(from..start)?),
+                    End::Semicolon,
+                )
+            })
+        });
+        Some(message.unwrap_or_default())
     }
 
     /// Puts `typedef` before the signature of an enum that a macro declares

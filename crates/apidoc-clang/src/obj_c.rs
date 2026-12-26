@@ -69,7 +69,13 @@ impl<'a> Iterator for Words<'a> {
         } else if rest.starts_with("...") {
             3
         } else if first == '"' {
-            rest[1..].find('"').map_or(rest.len(), |at| at + 2)
+            let mut escaped = false;
+            let end = rest.char_indices().skip(1).find(|&(_, c)| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            end.map_or(rest.len(), |(at, _)| at + 1)
         } else {
             first.len_utf8()
         };
@@ -168,9 +174,12 @@ fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
         "+" => method(reader),
         "@" => match reader.take().filter(|w| !w.space)?.text {
             "interface" => {
-                let name = reader.take_name()?.text.to_owned();
+                let mut name = reader.take_name()?.text.to_owned();
                 reader.take_group("<");
-                if reader.is_next(":") {
+                if let Some(category) = reader.take_group("(") {
+                    name = format!("{name}({})", category.trim());
+                    reader.take_group("<");
+                } else if reader.is_next(":") {
                     reader.take();
                     reader.take_name();
                     // Its arguments, and the protocols.
@@ -385,6 +394,94 @@ fn aligned(text: &str) -> String {
         out.push_str(line[from..end].trim_end());
     }
     out
+}
+
+/// Where the class, category or protocol that `text` starts with, after
+/// what may be before it, begins, and its name: `Shape`, `Shape(Area)`, or,
+/// for a class extension, `Shape()`.
+pub(crate) fn begins(text: &str) -> Option<(usize, String)> {
+    let at = Words { text, at: 0 }.find(|w| w.text == "@")?.at;
+    Some((at, read(&text[at..], None)?.name))
+}
+
+/// The class of the category `name`, and its own name.
+pub(crate) fn category(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(')')?.split_once('(')
+}
+
+/// The end of `text` that no declaration in it is: what is after its last
+/// `;`, `}` or `@end`.
+pub(crate) fn unended(text: &str) -> &str {
+    let mut from = 0;
+    let mut before = "";
+    for word in (Words { text, at: 0 }) {
+        if matches!(word.text, ";" | "}") || before == "@" && word.text == "end" {
+            from = word.end();
+        }
+        before = word.text;
+    }
+    &text[from..]
+}
+
+/// Where a declaration ends that may be deprecated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// At a `;`, bodies left out.
+    Semicolon,
+    /// At its body, or a `;`.
+    Body,
+    /// At a `,`, or the end of what it is in.
+    Comma,
+}
+
+/// The reason in the attribute or macro that deprecates the declaration
+/// `text` starts with, as Markdown: `Use b.` of
+/// `API_DEPRECATED("Use b.", ios(2.0, 9.0))`.
+pub(crate) fn why_deprecated(text: &str, end: End) -> Option<String> {
+    let mut reader = Reader {
+        words: Words { text, at: 0 },
+        taken: Vec::new(),
+    };
+    let mut depth = 0usize;
+    while let Some(word) = reader.take() {
+        match word.text {
+            ";" if depth == 0 => break,
+            "," if depth == 0 && end == End::Comma => break,
+            "{" if depth == 0 && end == End::Body => break,
+            "{" => {
+                // Its own members may be deprecated.
+                let mut open = 1usize;
+                while open > 0 {
+                    match reader.take()?.text {
+                        "{" => open += 1,
+                        "}" => open -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "}" => break,
+            name if name.to_lowercase().contains("deprecated") && reader.is_next("(") => {
+                let from = reader.taken.len();
+                reader.take_group("(");
+                let given = reader.taken[from..].iter().map(|w| w.text);
+                let strings = given
+                    .skip_while(|w| !w.starts_with('"'))
+                    .map_while(|w| w.strip_prefix('"')?.strip_suffix('"'));
+                let reason = strings.collect::<String>().replace("\\\"", "\"");
+                if reason.is_empty() {
+                    continue;
+                }
+                return Some(match name.ends_with("REPLACEMENT") {
+                    true => format!("Use `{reason}`."),
+                    false => reason,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where `@public` and the like are among the instance variables of the

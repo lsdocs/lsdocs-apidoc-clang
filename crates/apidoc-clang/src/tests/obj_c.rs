@@ -1327,3 +1327,419 @@ int f(void) DEPRECATED;
         ]
     );
 }
+
+/// Each item in the first header of `found`, with its path.
+fn paths(item: &Item) -> Vec<String> {
+    let items = item.members.iter().flat_map(Item::walk);
+    items
+        .map(|i| {
+            format!(
+                "{} {}",
+                i.construct.as_deref().unwrap_or("-"),
+                i.path.join(".")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn categories() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface Shape : NSObject
+- (void)draw;
+@end
+/// Sizes.
+@interface Shape (Area) <NSCopying>
+/// How large.
+- (int)area;
++ (int)unit;
+@property int width;
+- (void)draw;
+@end
+NS_CLASS_AVAILABLE_IOS(2_0)
+@interface NSString(Trim)
+- (NSString *)trimmed;
+@end
+@interface Missing (More)
+- (void)more;
+@end
+/** \\category Shape(Late)
+ * Named. */
+/** \\fn -[Shape late]
+ * Late. */
+@interface Shape (Late)
+- (void)late;
+@end
+";
+    let (_dir, found) = read("obj-c-categories", &[("a.h", header)]);
+    let problems = messages(&found);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("'Missing'"), "{problems:?}");
+    assert_eq!(
+        paths(&found.items[0]),
+        [
+            "class Shape",
+            "method Shape.draw",
+            "category Shape(Area)",
+            "method Shape.area",
+            "class-method Shape.unit",
+            "property Shape.width",
+            "category NSString(Trim)",
+            "method NSString.trimmed",
+            "category Missing(More)",
+            "method Missing.more",
+            "category Shape(Late)",
+            "method Shape.late",
+        ]
+    );
+    let area = find(&found.items, "Shape(Area)");
+    assert_eq!(area.docs.as_deref(), Some("Sizes."));
+    assert_eq!(area.bases, ["NSCopying"]);
+    assert_eq!(
+        Lang::ObjC.signature(area),
+        "@interface Shape (Area) <NSCopying>"
+    );
+    assert!(linked_in(area).contains(&"Shape -> Shape (class)".to_owned()));
+    assert_eq!(
+        Lang::ObjC.signature(find(&found.items, "NSString(Trim)")),
+        "@interface NSString(Trim)"
+    );
+    let docs = |name: &str| find(&found.items, name).docs.clone();
+    assert_eq!(docs("Shape(Late)").as_deref(), Some("Named."));
+}
+
+#[tokio::test]
+async fn a_class_lists_its_categories() {
+    let first = "\
+#import <Foundation/Foundation.h>
+/// A shape.
+@interface Shape : NSObject
+@end
+/// Here.
+@interface Shape (Area)
+/// Its area. See \\ref Shape(Color).
+- (int)area;
+@end
+/// \\private
+@interface Shape (Hidden)
+- (void)hidden;
+@end
+";
+    let second = "\
+#import \"a.h\"
+@interface Shape (Color)
+- (int)color;
+@end
+";
+    let (dir, _) = read("obj-c-lists", &[("a.h", first), ("b.h", second)]);
+    let mut settings = settings(&dir);
+    settings["paths"] = json!(["a.h", "b.h"]);
+    let text = format!(
+        "{ALL}```{{obj-c:auto-header}} b.h\n```\n\n{{obj-c:category}}`Shape(Color)` {{obj-c:meth}}`Shape.color` {{obj-c:meth}}`-[Shape(Color) color]`\n"
+    );
+    let out = build(&dir.0, settings, &[("a.md", &text)]).await;
+    let (last, problems) = last_links(&out);
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(last.len(), 3);
+    assert_eq!(last[1].split(" -> ").nth(1), last[2].split(" -> ").nth(1));
+    let page = &out.documents[0].0.children;
+    let text = plain_text(page);
+    let listed = text.find("Categories").expect("a list");
+    assert!(
+        text[listed..].starts_with("CategoriesShape(Area)Shape(Color)"),
+        "{text}"
+    );
+    assert!(!text.contains("Hidden"), "{text}");
+    let color = last[0].split(" -> ").nth(1).unwrap();
+    let to_color = links(page).iter().filter(|l| l.ends_with(color)).count();
+    // The list, the comment and the role.
+    assert_eq!(to_color, 3, "{:?}", links(page));
+}
+
+/// A class extension is a part of its class.
+#[test]
+fn extensions() {
+    let class = "\
+#import <Foundation/Foundation.h>
+@interface Shape : NSObject
+/// Its name.
+@property (readonly) int name;
+- (void)draw;
+@end
+";
+    // Read before the class, and after it.
+    let own = "\
+#import \"m.h\"
+/// Not shown.
+@interface Shape () {
+@public
+  int seed;
+}
+@property (readwrite) int name;
+/// Resets it.
+- (void)reset;
+@end
+@interface NSString ()
+- (void)gone;
+@end
+";
+    let hidden = "\
+#import \"m.h\"
+/// \\private
+@interface Shape ()
+- (void)hidden;
+@end
+";
+    let files = [("a.h", own), ("m.h", class), ("z.h", hidden)];
+    let (dir, _) = read("obj-c-extensions", &files);
+    let mut settings = settings(&dir);
+    settings["paths"] = json!(["a.h", "m.h", "z.h"]);
+    let found = dir.extract(settings);
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(paths(&found.items[0]), [""; 0]);
+    assert_eq!(
+        paths(&found.items[1]),
+        [
+            "class Shape",
+            "property Shape.name",
+            "method Shape.draw",
+            "ivar Shape.seed",
+            "method Shape.reset",
+            "method Shape.hidden",
+        ]
+    );
+    let name = find(&found.items, "Shape::name");
+    assert_eq!(name.docs.as_deref(), Some("Its name."));
+    let reset = find(&found.items, "Shape::reset");
+    assert_eq!(reset.location.as_ref().unwrap().file, "a.h");
+    let hidden = find(&found.items, "Shape::hidden");
+    assert_eq!(hidden.visibility, Visibility::Private);
+}
+
+/// A category by hand and by its auto directive, in both markups.
+#[tokio::test]
+async fn category_directives() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/// Sizes.
+@interface Shape (Area)
+- (int)area;
+@end
+";
+    let (dir, _) = read("obj-c-auto-category", &[("a.h", header)]);
+    let auto = [
+        ("a.md", "# A\n\n```{obj-c:auto-category} Shape(Area)\n```\n"),
+        ("a.rst", "A\n=\n\n.. obj-c:auto-category:: Shape(Area)\n"),
+    ];
+    let hand = [
+        (
+            "a.md",
+            "# A\n\n::::{obj-c:category} @interface Shape (Area)\n```{obj-c:method} - (int)area\n```\n::::\n",
+        ),
+        (
+            "a.rst",
+            "A\n=\n\n.. obj-c:category:: @interface Shape (Area)\n\n   .. obj-c:method:: - (int)area\n",
+        ),
+    ];
+    for file in auto.into_iter().chain(hand) {
+        let out = build(&dir.0, settings(&dir), &[file]).await;
+        assert!(out.documents[0].1.is_empty(), "{:?}", out.documents[0].1);
+        let targets = targets(&out);
+        for item in ["category Shape(Area)", "method Shape.area"] {
+            let item = format!("obj-c {item} -> ");
+            assert!(targets.iter().any(|t| t.starts_with(&item)), "{targets:?}");
+        }
+    }
+}
+
+/// A member without a comment has that of what it is declared as before.
+#[test]
+fn inherited_comments() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@protocol Root
+/// Of the root.
+- (void)deep;
+/// How wide.
+@property int width;
+@end
+@protocol Drawable <Root>
+/// Draws. See size().
+- (void)draw;
+/// A class's.
++ (void)draw;
+/// Of the protocol.
+- (void)both;
+@end
+@interface Base : NSObject
+/// Of the class.
+- (void)both;
+/// Of the base.
+- (void)own;
+@end
+@interface Middle : Base
+@end
+@interface Shape : Middle <Drawable>
+- (void)draw;
+- (void)deep;
+- (void)both;
+/// Its own.
+- (void)own;
+@property int width;
+- (void)none;
+@end
+@interface Base (More) <Drawable>
+- (void)draw;
+@end
+";
+    let (_dir, found) = read("obj-c-inherited", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let docs = |name: &str| find(&found.items, name).docs.clone().unwrap_or_default();
+    assert!(docs("Shape::draw").starts_with("Draws."));
+    assert_eq!(docs("Shape::deep"), "Of the root.");
+    assert_eq!(docs("Shape::both"), "Of the class.");
+    assert_eq!(docs("Shape::own"), "Its own.");
+    assert_eq!(docs("Shape::width"), "How wide.");
+    assert_eq!(docs("Shape::none"), "");
+    assert!(docs("Base::draw").starts_with("Draws."));
+    let draw = find(&found.items, "Shape::draw");
+    let scopes: Vec<_> = draw.docs_nodes.iter().map(|n| &n.node).collect();
+    assert!(
+        matches!(&scopes[..], [DocNode::Mention { scope: Some(path), .. }] if path.join(".") == "Drawable.draw"),
+        "{scopes:?}"
+    );
+}
+
+/// The tags of Apple's own headers.
+#[tokio::test]
+async fn header_doc_commands() {
+    let comment = "\
+/*!
+ @abstract   Draws it.
+ @discussion Slowly. See {nope}`x`.
+
+ @code
+ @abstract x;
+ @endcode
+ */
+";
+    let header = format!("{comment}void draw(void);\n");
+    let (dir, found) = read("obj-c-header-doc", &[("a.h", &header)]);
+    let docs = find(&found.items, "draw").docs.clone().unwrap();
+    assert!(
+        docs.contains(" @abstract x;") || docs.contains("\n@abstract x;"),
+        "{docs}"
+    );
+    let page = "# A\n\n```{obj-c:auto-function} draw\n```\n";
+    let out = build(&dir.0, settings(&dir), &[("a.md", page)]).await;
+    let text = plain_text(&out.documents[0].0.children);
+    assert!(text.contains("Draws it.Slowly."), "{text}");
+    assert!(!text.contains("discussion"), "{text}");
+    // A finding in the text is where it is in the header.
+    let draw = find(&found.items, "draw");
+    let docs = draw.docs.as_deref().unwrap();
+    for word in ["Draws", "Slowly", "{nope}", "x;"] {
+        let at = docs.find(word).unwrap();
+        let mut spans = draw.docs_map.iter();
+        let span = spans.find(|s| s.text[0] as usize <= at && at < s.text[1] as usize);
+        let span = span.unwrap_or_else(|| panic!("no place for {word}"));
+        let source = span.source[0] as usize + at - span.text[0] as usize;
+        assert!(header[source..].starts_with(word), "{word}");
+    }
+
+    // They are not C's.
+    let found = dir.extract(json!({"paths": ["a.h"]}));
+    let docs = find(&found.items, "draw").docs.clone().unwrap();
+    assert!(docs.starts_with("@abstract   Draws it."), "{docs}");
+}
+
+const DEPRECATED: &str = "\
+#import <Foundation/Foundation.h>
+__attribute__((deprecated(\"Use \\\"B\\\" @ home.\")))
+@interface A : NSObject
+- (void)a __attribute__((deprecated(\"Use b.\")));
+- (void)b;
+- (void)c __attribute__((deprecated));
+- (void)d __attribute__((availability(macos, introduced=10.1, deprecated=10.9, message=\"Use e.\")));
+- (void)e __attribute__((availability(macos, introduced=10.1)));
+@property int f __attribute__((deprecated(\"One \" \"two.\")));
+- (void)g __attribute__((unavailable(\"No.\")));
+- (void)h __attribute__((availability(macos, introduced=10.1, deprecated=100000)));
+@end
+typedef NS_ENUM(NSInteger, Side) {
+  SideA __attribute__((deprecated(\"Use SideB.\"))) = 1,
+  SideB
+} __attribute__((deprecated(\"No sides.\")));
+struct S { int x __attribute__((deprecated(\"Inner.\"))); } __attribute__((deprecated));
+int i(void) __attribute__((deprecated(\"Use j.\")));
+int j(void);
+[[deprecated(\"Old.\")]] int k(void);
+static inline int l(void) __attribute__((deprecated)) { return 1; }
+int m(void) __attribute__((deprecated(\"Not l.\")));
+";
+
+/// The names of what is deprecated in `found`, and why.
+fn deprecated(found: &Extracted) -> Vec<String> {
+    let items = found.items.iter().flat_map(Item::walk);
+    items
+        .filter_map(|i| Some(format!("{}: {}", i.name(), i.deprecated.as_ref()?)))
+        .collect()
+}
+
+#[test]
+fn deprecated_items() {
+    let (_dir, found) = read("obj-c-deprecated", &[("a.h", DEPRECATED)]);
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(
+        deprecated(&found),
+        [
+            "A: Use \"B\" @ home.",
+            "a: Use b.",
+            "c: ",
+            "d: Use e.",
+            "f: One two.",
+            "Side: No sides.",
+            "SideA: Use SideB.",
+            "S: ",
+            "x: Inner.",
+            "i: Use j.",
+            "k: Old.",
+            "l: ",
+            "m: Not l.",
+        ]
+    );
+}
+
+/// Apple's macros, without the headers that define them.
+#[test]
+fn deprecated_by_macros() {
+    let header = "\
+#import <UIKit/UIKit.h>
+NS_CLASS_DEPRECATED_IOS(2_0, 9_0, \"Use B.\") @interface A : UIView
+- (void)a API_DEPRECATED(\"Use b.\", ios(2.0, 9.0));
+- (void)b API_DEPRECATED_WITH_REPLACEMENT(\"c\", ios(2.0, 9.0));
+- (void)c DEPRECATED_MSG_ATTRIBUTE(\"No.\");
+- (void)d API_AVAILABLE(ios(2.0));
+- (void)e NS_DEPRECATED_IOS(2_0, 9_0);
+@end
+typedef NS_ENUM(NSInteger, Side) {
+  SideA NS_ENUM_DEPRECATED_IOS(2_0, 9_0, \"Use SideB.\"),
+  SideB
+};
+";
+    let dir = Headers::new("obj-c-deprecated-macros", &[("a.h", header)]);
+    let found = dir.extract(json!({"paths": ["a.h"], "extensions": {"h": "obj-c"}}));
+    assert_eq!(messages(&found).len(), 1, "{:?}", messages(&found));
+    assert_eq!(
+        deprecated(&found),
+        [
+            "A: Use B.",
+            "a: Use b.",
+            "b: Use `c`.",
+            "c: No.",
+            "e: ",
+            "SideA: Use SideB.",
+        ]
+    );
+}

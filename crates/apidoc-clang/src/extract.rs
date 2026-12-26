@@ -643,6 +643,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             .push(file.to_string_lossy().replace('\\', "/"));
     }
     merge_namespaces(&mut found.items);
+    obj_c::settle(&mut found.items);
     for header in &mut found.items {
         let domain = header.domain.clone().unwrap_or_default();
         hide_namespaces(&mut header.members, &domain, &openings);
@@ -654,8 +655,9 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         }
     }
     list_specializations(&mut found.items, "cpp", settings.internal);
+    obj_c::list_categories(&mut found.items, settings.internal);
     refer_to_labels(&mut found.items, &labels.into_inner());
-    obj_c::refer_by_sign(&mut found.items);
+    obj_c::refer_exactly(&mut found.items);
     Ok(found)
 }
 
@@ -1213,7 +1215,11 @@ impl Walker<'_> {
     /// and where its runs are in the source, from the comment at
     /// `range` of the file if it is there, that of `of`.
     fn doc(&self, stripped: &str, range: Option<(usize, usize)>, of: Of<'_>) -> Option<Doc> {
-        let converted = text::convert(stripped, self.lang.domain(), self.selectors.as_ref());
+        let read = match self.lang {
+            Lang::ObjC => text::header_doc(stripped),
+            _ => Cow::Borrowed(stripped),
+        };
+        let converted = text::convert(&read, self.lang.domain(), self.selectors.as_ref());
         if converted.docs.trim().is_empty() {
             return None;
         }
@@ -1419,7 +1425,9 @@ impl Walker<'_> {
                         push(&mut out, item);
                     }
                 }
-                EntityKind::ObjCInterfaceDecl | EntityKind::ObjCProtocolDecl => {
+                EntityKind::ObjCInterfaceDecl
+                | EntityKind::ObjCProtocolDecl
+                | EntityKind::ObjCCategoryDecl => {
                     out.extend(self.obj_c(&child, path));
                 }
                 EntityKind::MacroDefinition => {
@@ -1490,6 +1498,9 @@ impl Walker<'_> {
         }
         self.set_docs(&mut item, entity);
         item.location = self.location(entity);
+        if self.lang == Lang::ObjC {
+            item.deprecated = self.deprecated(entity);
+        }
         item.visibility = match entity.get_accessibility() {
             Some(Accessibility::Private) => Visibility::Private,
             Some(Accessibility::Protected) => Visibility::Protected,
@@ -1701,22 +1712,26 @@ impl Walker<'_> {
             signature.params = overloads::parameters(entity);
         }
         // An override says what it overrides, unless it says more.
-        if item.docs.is_none()
-            && let Some((mut doc, base)) = entity
-                .get_overridden_methods()
-                .into_iter()
-                .flatten()
-                .find_map(|m| Some((self.comment(&m)?, m)))
-        {
-            let path = path_of(&base);
-            for recorded in &mut doc.nodes {
-                if let DocNode::Mention { scope, .. } = &mut recorded.node {
-                    *scope = Some(path.clone());
-                }
-            }
-            doc.set(&mut item);
+        if item.docs.is_none() {
+            let overridden = entity.get_overridden_methods();
+            self.inherit(&mut item, overridden.into_iter().flatten());
         }
         Some(item)
+    }
+
+    /// Gives `item` the first doc comment one of `bases` has.
+    fn inherit<'tu>(&self, item: &mut Item, mut bases: impl Iterator<Item = Entity<'tu>>) {
+        let found = bases.find_map(|m| Some((self.comment(&m)?, m)));
+        let Some((mut doc, base)) = found else {
+            return;
+        };
+        let path = path_of(&base);
+        for recorded in &mut doc.nodes {
+            if let DocNode::Mention { scope, .. } = &mut recorded.node {
+                *scope = Some(path.clone());
+            }
+        }
+        doc.set(item);
     }
 
     fn variable(&mut self, entity: &Entity, path: &[String], in_record: bool) -> Option<Item> {
@@ -1904,7 +1919,14 @@ pub(crate) fn path_of(entity: &Entity) -> Vec<String> {
         };
         // The outermost is the file.
         if around.is_some() {
-            path.extend(own_name(&parent));
+            let name = own_name(&parent);
+            // A category's methods are its class's.
+            path.extend(name.map(|name| match crate::obj_c::category(&name) {
+                Some((class, _)) if parent.get_kind() == EntityKind::ObjCCategoryDecl => {
+                    class.to_owned()
+                }
+                _ => name,
+            }));
         }
     }
     path.reverse();
@@ -1914,6 +1936,9 @@ pub(crate) fn path_of(entity: &Entity) -> Vec<String> {
 /// The name of `entity`, with the arguments of a specialization of a class
 /// or variable template: `Vec<bool>`.
 fn own_name(entity: &Entity) -> Option<String> {
+    if entity.get_kind() == EntityKind::ObjCCategoryDecl {
+        return obj_c::category_name(entity);
+    }
     let name = entity.get_name()?;
     let may_have = match entity.get_kind() {
         EntityKind::ClassTemplatePartialSpecialization => true,
@@ -1955,7 +1980,7 @@ fn namespace(path: Vec<String>) -> Item {
 /// Lists the specializations of each template among `items` below its doc
 /// comment, hidden ones only if `private`.
 fn list_specializations(items: &mut [Item], domain: &str, private: bool) {
-    let mut lists: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    let mut lists = Lists::new();
     for item in items.iter().flat_map(Item::walk) {
         let template = bare(item.name());
         if item.kind.is_callable()
@@ -1969,30 +1994,38 @@ fn list_specializations(items: &mut [Item], domain: &str, private: bool) {
         path.push(template.to_owned());
         lists.entry(path).or_default().push(item.name().to_owned());
     }
-    fn add(items: &mut [Item], domain: &str, lists: &mut BTreeMap<Vec<String>, Vec<String>>) {
-        for item in items {
-            add(&mut item.members, domain, lists);
-            let Some(names) = lists.remove(&item.path) else {
-                continue;
-            };
-            let mut lines = Vec::new();
-            for name in names {
-                lines.push(format!("- {}", placeholder(item.docs_nodes.len())));
-                item.docs_nodes.push(RecordedNode {
-                    original: name.clone(),
-                    node: DocNode::Mention {
-                        domain: domain.to_owned(),
-                        target: name,
-                        scope: None,
-                    },
-                });
-            }
-            item.sections
-                .push(("Specializations".to_owned(), lines.join("\n")));
+    add_lists(items, "Specializations", &mut lists, &|name| {
+        DocNode::Mention {
+            domain: domain.to_owned(),
+            target: name,
+            scope: None,
         }
-    }
-    if !lists.is_empty() {
-        add(items, domain, &mut lists);
+    });
+}
+
+/// Names of items to list, by the path of the item that lists them.
+type Lists = BTreeMap<Vec<String>, Vec<String>>;
+
+/// Gives each of `items` that has one of `lists` the section `title` with
+/// it, each name as the node `of` makes. Each list goes to one item.
+fn add_lists(items: &mut [Item], title: &str, lists: &mut Lists, of: &dyn Fn(String) -> DocNode) {
+    for item in items {
+        if lists.is_empty() {
+            return;
+        }
+        add_lists(&mut item.members, title, lists, of);
+        let Some(names) = lists.remove(&item.path) else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        for name in names {
+            lines.push(format!("- {}", placeholder(item.docs_nodes.len())));
+            item.docs_nodes.push(RecordedNode {
+                original: name.clone(),
+                node: of(name),
+            });
+        }
+        item.sections.push((title.to_owned(), lines.join("\n")));
     }
 }
 

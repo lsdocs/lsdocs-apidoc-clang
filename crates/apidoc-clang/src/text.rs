@@ -1,5 +1,6 @@
 //! Declarations as written, and the references in Doxygen comments.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::extract::{declares_concept, may_be_concept, path_of};
@@ -1152,6 +1153,26 @@ pub(crate) fn convert(text: &str, domain: &str, selectors: Option<&BTreeSet<Stri
         at += len + 1;
     }
     b.out
+}
+
+/// `text`, a stripped comment, with HeaderDoc's `@abstract` and
+/// `@discussion` as `@brief` and `@details`, all else in its place.
+pub(crate) fn header_doc(text: &str) -> Cow<'_, str> {
+    // Each as long as what it is read as, with the spaces after that.
+    const COMMANDS: [(&str, &str); 2] = [("abstract", "brief   "), ("discussion", "details   ")];
+    let mut code = Code::default();
+    let mut out = Cow::Borrowed(text);
+    let mut at = 0;
+    for line in text.split('\n') {
+        let content = line.trim_start();
+        let name = command(content).filter(|_| !code.holds(line));
+        if let Some((name, read)) = COMMANDS.iter().find(|(c, _)| Some(*c) == name) {
+            let from = at + line.len() - content.len() + 1;
+            out.to_mut().replace_range(from..from + name.len(), read);
+        }
+        at += line.len() + 1;
+    }
+    out
 }
 
 /// The names of the section `line` starts and of the anchors in it.
