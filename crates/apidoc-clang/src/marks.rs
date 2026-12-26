@@ -42,7 +42,7 @@ pub(crate) fn may_name(written: &str, name: &str) -> bool {
 }
 
 /// What a header's comments say of its lines.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Marks {
     /// The lines between `\cond` and `\endcond`, first and last.
     hidden: Vec<(u32, u32)>,

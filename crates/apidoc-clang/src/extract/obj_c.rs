@@ -15,6 +15,9 @@ use crate::text;
 /// The mark (in [`Item::extra`]) of an item that is C's too.
 pub(crate) const IN_C: &str = "in_c";
 
+/// The domain of Objective-C.
+const DOMAIN: &str = "obj-c";
+
 /// The construct of a class extension, until [`settle`] has its members.
 const EXTENSION: &str = "extension";
 
@@ -27,6 +30,20 @@ pub(super) fn category_name(entity: &Entity) -> Option<String> {
     Some(name)
 }
 
+/// Those of `headers` that hold Objective-C.
+fn own(headers: &[Item]) -> impl Iterator<Item = &Item> {
+    headers.iter().filter(|h| is_own(h))
+}
+
+/// [`own`], to change them.
+fn own_mut(headers: &mut [Item]) -> impl Iterator<Item = &mut Item> {
+    headers.iter_mut().filter(|h| is_own(h))
+}
+
+fn is_own(header: &Item) -> bool {
+    header.domain.as_deref() == Some(DOMAIN)
+}
+
 /// Gives each class of `headers` the members of its extensions, whatever
 /// header they are in, makes the categories of one name one, and leaves out
 /// what a category declares again.
@@ -36,7 +53,7 @@ pub(super) fn settle(headers: &mut [Item]) {
     // name after the first.
     let mut parts = Vec::new();
     let mut categories = HashSet::new();
-    for header in headers.iter_mut() {
+    for header in own_mut(headers) {
         parts.extend(header.members.extract_if(.., |i| {
             is(i, EXTENSION) || is(i, "category") && !categories.insert(i.path.clone())
         }));
@@ -47,7 +64,7 @@ pub(super) fn settle(headers: &mut [Item]) {
         } else {
             "category"
         };
-        let mut items = headers.iter_mut().flat_map(|h| &mut h.members);
+        let mut items = own_mut(headers).flat_map(|h| &mut h.members);
         let whole = items.find(|i| is(i, construct) && i.path == part.path);
         let Some(whole) = whole else {
             continue;
@@ -74,14 +91,14 @@ pub(super) fn settle(headers: &mut [Item]) {
     }
     // What a category has that its class has too.
     let mut again = Vec::new();
-    let classes = headers.iter().flat_map(|h| &h.members);
+    let classes = own(headers).flat_map(|h| &h.members);
     let known: HashSet<(Option<String>, Vec<String>)> = classes
         .filter(|i| is(i, "class"))
         .flat_map(|c| &c.members)
         .map(|m| (m.construct.clone(), m.path.clone()))
         .collect();
     let mut in_categories = HashSet::new();
-    for item in headers.iter_mut().flat_map(|h| &mut h.members) {
+    for item in own_mut(headers).flat_map(|h| &mut h.members) {
         if is(item, "category") {
             again.extend(item.members.extract_if(.., |m| {
                 let key = (m.construct.clone(), m.path.clone());
@@ -90,7 +107,7 @@ pub(super) fn settle(headers: &mut [Item]) {
         }
     }
     for member in again {
-        let scopes = headers.iter_mut().flat_map(|h| &mut h.members);
+        let scopes = own_mut(headers).flat_map(|h| &mut h.members);
         let scopes = scopes.filter(|i| is(i, "class") || is(i, "category"));
         let mut members = scopes.flat_map(|c| &mut c.members);
         if let Some(known) = members.find(|m| is_same(m, &member)) {
@@ -116,7 +133,7 @@ fn take_missing_docs(known: &mut Item, mut again: Item) {
 /// hidden ones only if `private`.
 pub(super) fn list_categories(headers: &mut [Item], private: bool) {
     let mut lists = Lists::new();
-    for item in headers.iter().flat_map(|h| &h.members) {
+    for item in own(headers).flat_map(|h| &h.members) {
         if item.construct.as_deref() == Some("category")
             && (private || item.visibility != Visibility::Private)
             && let Some((class, _)) = obj_c::category(item.name())
@@ -125,10 +142,10 @@ pub(super) fn list_categories(headers: &mut [Item], private: bool) {
             list.push(item.name().to_owned());
         }
     }
-    for item in headers.iter_mut().flat_map(|h| &mut h.members) {
+    for item in own_mut(headers).flat_map(|h| &mut h.members) {
         if item.construct.as_deref() == Some("class") {
             let of = |name| DocNode::Role {
-                domain: "obj-c".to_owned(),
+                domain: DOMAIN.to_owned(),
                 role: "category".to_owned(),
                 target: name,
                 title: None,
@@ -281,6 +298,7 @@ fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
     for item in items {
         for recorded in &mut item.docs_nodes {
             if let DocNode::Role {
+                domain,
                 role,
                 target,
                 title,
@@ -289,19 +307,16 @@ fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
                 && let Some(name) = referred(&recorded.original)
                 && categories.contains(name)
             {
+                // It may be a comment of C++.
+                DOMAIN.clone_into(domain);
                 "category".clone_into(role);
                 name.clone_into(target);
                 title.take_if(|title| title == name);
                 continue;
             }
-            let (domain, target, title) = match &recorded.node {
-                DocNode::Role {
-                    domain,
-                    target,
-                    title,
-                    ..
-                } => (domain, target, title.clone()),
-                DocNode::Mention { domain, target, .. } => (domain, target, None),
+            let (target, title) = match &recorded.node {
+                DocNode::Role { target, title, .. } => (target, title.clone()),
+                DocNode::Mention { target, .. } => (target, None),
                 _ => continue,
             };
             if !obj_c::is_bracketed(target) {
@@ -313,7 +328,7 @@ fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
             };
             if methods.contains(&(kind, split_name(&obj_c::read_name(target)))) {
                 recorded.node = DocNode::Role {
-                    domain: domain.clone(),
+                    domain: DOMAIN.to_owned(),
                     role: role.to_owned(),
                     target: target.clone(),
                     title,

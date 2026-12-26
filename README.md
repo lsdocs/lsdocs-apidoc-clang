@@ -5,7 +5,7 @@ built on an LSP-style protocol, whose parsers, transformers and renderers
 are plugins.
 
 `crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtin `apidoc-clang`):
-documents C, C++ and Objective-C headers with libclang, one plugin for
+documents C, C++, Objective-C and Objective-C++ headers with libclang, one plugin for
 all: each header in its language (by its extension, or a setting),
 its items in the `c`, `cpp` or `obj-c` domain, their comments read as Doxygen's:
 references (`\ref`, `\link`, `#name`) here, sections (`\param`) by
@@ -86,6 +86,25 @@ for the common macros and types (`NS_ENUM`, `NSString`), and warns once of the
 headers it did not find. To have the types of a framework known, give clang its
 headers, with `-isysroot`, `-F` or `-isystem` in `obj_c_args`; `@import` needs
 `-fmodules` too.
+
+### Objective-C++
+
+A header of both is `obj-cpp`:
+
+```toml
+extensions = { h = "obj-c", hh = "obj-cpp" }
+```
+
+- Its classes, protocols and categories are items of `obj-c`; all else, C too, is of
+  `cpp`. Place them with `cpp:auto-header` and `obj-c:auto-header`, or their own
+  directives. It has a header item in each of the two domains, or in only one if there
+  is nothing for the other.
+- It is read as C++20, with `args`, then `cpp_args`, then `obj_c_args`.
+- Types in signatures and names in comments lead to the items of either. If both have
+  an item of the name, one of the domain the comment is in goes first.
+- `\class Shape` or `\fn Shape::draw` in a comment that is not above its item names
+  what has that name in full, in C++ first; `-[Shape draw]` names the method.
+- Only what is in `extern "C"` is also found by the roles of `c`.
 
 ## Groups
 
@@ -321,7 +340,3 @@ goes for an item with `\private`, and for the text from `\internal` to
 - The executable has no prebuilt release for Linux with musl: a
   static musl binary cannot load libclang (`cargo install` with a
   dynamically linked musl works).
-
-## TODO
-
-- [ ] Objective-C++ headers.

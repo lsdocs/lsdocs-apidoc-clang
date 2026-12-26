@@ -700,6 +700,8 @@ pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
         match next.text {
             // Its value may be one, the size of a field, the type of an enum.
             "=" => break,
+            // What follows are a type and a condition.
+            "-" | "requires" => break,
             ":" => {
                 reader.take();
                 reader.take();

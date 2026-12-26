@@ -85,16 +85,27 @@ impl Entry {
 }
 
 /// The language a header is parsed in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
     C,
     Cpp,
     ObjC,
+    ObjCpp,
+}
+
+/// What of a header a [`Walker`] documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    All,
+    /// Classes, protocols and categories of Objective-C.
+    ObjC,
+    /// All else.
+    Rest,
 }
 
 impl Mode {
     /// The names settings have for them, for errors.
-    const NAMES: &str = "`c`, `cpp` or `obj-c`";
+    const NAMES: &str = "`c`, `cpp`, `obj-c` or `obj-cpp`";
 
     /// The one a settings value names.
     fn named(name: &str) -> Option<Self> {
@@ -102,17 +113,24 @@ impl Mode {
             "c" => Some(Mode::C),
             "cpp" => Some(Mode::Cpp),
             "obj-c" => Some(Mode::ObjC),
+            "obj-cpp" => Some(Mode::ObjCpp),
             _ => None,
         }
     }
 
-    /// The language its items are documented in.
-    fn lang(self) -> Lang {
+    /// The languages its items are documented in, and which of them in each.
+    fn parts(self) -> &'static [(Lang, Part)] {
         match self {
-            Mode::C => Lang::C,
-            Mode::Cpp => Lang::Cpp,
-            Mode::ObjC => Lang::ObjC,
+            Mode::C => &[(Lang::C, Part::All)],
+            Mode::Cpp => &[(Lang::Cpp, Part::All)],
+            Mode::ObjC => &[(Lang::ObjC, Part::All)],
+            Mode::ObjCpp => &[(Lang::Cpp, Part::Rest), (Lang::ObjC, Part::ObjC)],
         }
+    }
+
+    /// Whether Objective-C may be in it.
+    fn has_obj_c(self) -> bool {
+        matches!(self, Mode::ObjC | Mode::ObjCpp)
     }
 }
 
@@ -229,32 +247,27 @@ impl Settings {
     /// The compiler arguments of the headers of `mode`, include directories
     /// `includes` among them.
     fn arguments(&self, mode: Mode, includes: &[PathBuf]) -> Vec<String> {
+        // Blocks and `weak` need these where they are no default.
+        const OBJ_C: [&str; 3] = ["-fblocks", "-fobjc-arc", "-fobjc-runtime=macosx"];
         let own: &[&str] = match mode {
             Mode::C => &["-x", "c", "-std=c17"],
             Mode::Cpp => &["-x", "c++", "-std=c++20"],
-            // Blocks and `weak` need these where they are no default.
-            Mode::ObjC => &[
-                "-x",
-                "objective-c",
-                "-fblocks",
-                "-fobjc-arc",
-                "-fobjc-runtime=macosx",
-            ],
+            Mode::ObjC => &["-x", "objective-c"],
+            Mode::ObjCpp => &["-x", "objective-c++", "-std=c++20"],
         };
-        let mut arguments: Vec<String> = own.iter().map(|a| (*a).to_owned()).collect();
+        let own = own.iter().chain(OBJ_C.iter().filter(|_| mode.has_obj_c()));
+        let mut arguments: Vec<String> = own.map(|a| (*a).to_owned()).collect();
         // It would stop reading the header after so many.
         arguments.push("-ferror-limit=0".to_owned());
         arguments.extend(includes.iter().map(|d| format!("-I{}", d.display())));
         arguments.extend(self.args.iter().cloned());
-        arguments.extend(
-            match mode {
-                Mode::C => &self.c_args,
-                Mode::Cpp => &self.cpp_args,
-                Mode::ObjC => &self.obj_c_args,
-            }
-            .iter()
-            .cloned(),
-        );
+        let of_language: &[&Vec<String>] = match mode {
+            Mode::C => &[&self.c_args],
+            Mode::Cpp => &[&self.cpp_args],
+            Mode::ObjC => &[&self.obj_c_args],
+            Mode::ObjCpp => &[&self.cpp_args, &self.obj_c_args],
+        };
+        arguments.extend(of_language.iter().copied().flatten().cloned());
         arguments
     }
 }
@@ -454,8 +467,10 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut named = Vec::new();
     let mut openings = BTreeMap::new();
     let labels = RefCell::default();
-    // Headers of Objective-C that are parsed as C.
-    let mut objective_c: Vec<String> = Vec::new();
+    // Headers of Objective-C that are parsed as C or C++, by extension.
+    let mut objective_c: BTreeMap<(Mode, String), Vec<String>> = BTreeMap::new();
+    // Those of both C++ and Objective-C.
+    let mut mixed: HashSet<String> = HashSet::new();
     // What headers of Objective-C include that is not there.
     let mut missing: BTreeSet<String> = BTreeSet::new();
     let mut included: BTreeSet<PathBuf> = BTreeSet::new();
@@ -478,7 +493,6 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 .push((header.shown, header.full));
             continue;
         };
-        let lang = mode.lang();
         let source = match std::fs::read_to_string(&header.full) {
             Ok(s) => s,
             Err(e) => {
@@ -509,7 +523,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         };
         let mut parsed = parse(&unsaved, &arguments);
         let mut lacking = Vec::new();
-        if mode == Mode::ObjC
+        if mode.has_obj_c()
             && let Ok(tu) = &parsed
         {
             lacking = stand_in::missing(tu);
@@ -534,8 +548,12 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             }
         };
         let errors = errors(&tu, &header);
-        if mode == Mode::C && errors.iter().any(|e| e.starts_objective_c(&source)) {
-            objective_c.push(header.shown.clone());
+        if !mode.has_obj_c() && errors.iter().any(|e| e.starts_objective_c(&source)) {
+            let key = (mode, extension(&header.full).to_owned());
+            objective_c
+                .entry(key)
+                .or_default()
+                .push(header.shown.clone());
         } else if is_whole {
             // Those of one that is not follow from what it lacks.
             let errors = errors.into_iter().map(|e| problem(e.message));
@@ -557,47 +575,81 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 )
             })
             .collect();
-        let mut walker = Walker {
-            lang,
-            shown: &header.shown,
-            source: &source,
-            internal: settings.internal,
-            seen: &mut seen,
-            marks: Marks::read(&source, &inactive),
-            taken: RefCell::default(),
-            labels: &labels,
-            openings: &mut openings,
-            scopes: Vec::new(),
-            selectors: (lang == Lang::ObjC).then(|| obj_c::selectors(&tu)),
-            active: match lang {
-                Lang::ObjC => Cow::Owned(crate::obj_c::active(&source, &inactive)),
-                _ => Cow::Borrowed(&source),
-            },
+        let marks = Marks::read(&source, &inactive);
+        let selectors = mode.has_obj_c().then(|| obj_c::selectors(&tu));
+        let active = match mode.has_obj_c() {
+            true => Cow::Owned(crate::obj_c::active(&source, &inactive)),
+            false => Cow::Borrowed(source.as_str()),
         };
-        // The header is a module, not part of its members' names.
-        let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
-        item.domain = Some(lang.domain().to_owned());
-        item.construct = Some("header".to_owned());
-        item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
-        if let Some(doc) = text::file_comment(&source, settings.internal)
-            .and_then(|(text, range)| walker.doc(&text, Some(range), Of::File))
-        {
-            doc.set(&mut item);
-        }
-        item.location = Some(Location {
-            file: header.shown.clone(),
-            line: Some(1),
-        });
-        item.members = walker.members(&tu.get_entity(), &[], false);
-        if lang == Lang::ObjC {
-            obj_c::mark_c(&mut item.members);
-            obj_c::classes_first(&mut item.members);
+        // Each of its languages has a header of its own, of one name.
+        let mut parts = Vec::new();
+        let mut comments = Vec::new();
+        for &(lang, part) in mode.parts() {
+            let mut walker = Walker {
+                lang,
+                part,
+                obj_c: mode.has_obj_c(),
+                shown: &header.shown,
+                source: &source,
+                internal: settings.internal,
+                seen: &mut seen,
+                marks: marks.clone(),
+                taken: RefCell::default(),
+                labels: &labels,
+                openings: &mut openings,
+                scopes: Vec::new(),
+                selectors: selectors.clone(),
+                active: Cow::Borrowed(&*active),
+            };
+            // The header is a module, not part of its members' names.
+            let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
+            item.domain = Some(lang.domain().to_owned());
+            item.construct = Some("header".to_owned());
+            item.signature = Some(text_signature(format!("#include \"{}\"", header.include)));
+            if let Some(doc) = text::file_comment(&source, settings.internal)
+                .and_then(|(text, range)| walker.doc(&text, Some(range), Of::File))
+            {
+                doc.set(&mut item);
+            }
+            item.location = Some(Location {
+                file: header.shown.clone(),
+                line: Some(1),
+            });
+            item.members = walker.members(&tu.get_entity(), &[], false);
+            if lang == Lang::ObjC {
+                if part == Part::All {
+                    obj_c::mark_c(&mut item.members);
+                }
+                obj_c::classes_first(&mut item.members);
+            }
             if !is_whole {
                 stand_in::forget_types(&mut item.members);
             }
+            comments.push(walker.named());
+            parts.push(item);
         }
-        named.extend(walker.named());
-        found.items.push(item);
+        for i in 0..marks.named.len() {
+            let read: Vec<_> = comments
+                .iter_mut()
+                .map(|c| std::mem::take(&mut c[i]))
+                .collect();
+            // It is above its item, whatever that is.
+            if !read.iter().any(|(is_taken, _)| *is_taken) {
+                named.push(read.into_iter().filter_map(|(_, doc)| doc).collect());
+            }
+        }
+        if let [rest, own] = parts.as_slice() {
+            match (rest.members.is_empty(), own.members.is_empty()) {
+                (true, false) => {
+                    parts.remove(0);
+                }
+                (false, _) => {
+                    mixed.insert(header.module.clone());
+                }
+                _ => {}
+            }
+        }
+        found.items.append(&mut parts);
     }
     for (extension, files) in unmapped {
         // A file a later entry documents (with its `language`) is not
@@ -628,10 +680,14 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             missing.join(", ")
         )));
     }
-    if !objective_c.is_empty() {
+    for ((mode, extension), headers) in objective_c {
+        let (read, language, name) = match mode {
+            Mode::Cpp => ("C++", "Objective-C++", "obj-cpp"),
+            _ => ("C", "Objective-C", "obj-c"),
+        };
         found.diagnostics.push(problem(format!(
-            "{}: read as C, but this is Objective-C: set `extensions = {{ h = \"obj-c\" }}`, or the `language` of the entry in `paths`",
-            objective_c.join(", ")
+            "{}: read as {read}, but this is {language}: set `extensions = {{ {extension} = \"{name}\" }}`, or the `language` of the entry in `paths`",
+            headers.join(", ")
         )));
     }
     let root = plain(root);
@@ -644,13 +700,19 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     }
     merge_namespaces(&mut found.items);
     obj_c::settle(&mut found.items);
+    // What was in it may be in a class of another header now.
+    found.items.retain(|header| {
+        let is_rest =
+            header.domain.as_deref() == Some(Lang::ObjC.domain()) && header.members.is_empty();
+        !(is_rest && mixed.contains(header.name()))
+    });
     for header in &mut found.items {
         let domain = header.domain.clone().unwrap_or_default();
         hide_namespaces(&mut header.members, &domain, &openings);
     }
     let places = Spots::of(&found.items);
     for comment in named {
-        if let Some(problem) = comment.place(&mut found.items, &places) {
+        if let Some(problem) = place(comment, &mut found.items, &places) {
             found.diagnostics.push(problem);
         }
     }
@@ -906,11 +968,35 @@ fn hide_namespaces(items: &mut [Item], domain: &str, openings: &Openings) {
 /// shown.
 type Openings = BTreeMap<(String, Vec<String>), bool>;
 
+/// Gives the item a comment names its text, or says there is none. Of a
+/// header of two languages, the comment is given as read in each; an item
+/// at the place it names goes before one whose name only ends so.
+fn place(mut read: Vec<NamedDoc>, headers: &mut [Item], places: &Spots) -> Option<Diagnostic> {
+    let mut best = 0;
+    if read.len() > 1 {
+        let found = [true, false].into_iter().find_map(|whole| {
+            let mut read = read.iter();
+            read.position(|doc| doc.find(headers, places, whole).is_ok())
+        });
+        best = found.unwrap_or(0);
+    }
+    if read.is_empty() {
+        return None;
+    }
+    read.swap_remove(best).place(headers, places)
+}
+
 impl NamedDoc {
     /// Where the item it names is: seen from its scope and each around it,
     /// or else the only one whose name ends so. Of several declarations, the
-    /// one with its parameters, in its own file.
-    fn find<'p>(&self, headers: &[Item], places: &'p Spots) -> Result<&'p Spot, String> {
+    /// one with its parameters, in its own file. If `whole`, not one whose
+    /// name only ends so.
+    fn find<'p>(
+        &self,
+        headers: &[Item],
+        places: &'p Spots,
+        whole: bool,
+    ) -> Result<&'p Spot, String> {
         let written = &self.named.path;
         // `\fn Shape::drawIn:`: its colon may be of the selector.
         let word = self.named.written.split_whitespace().nth(1);
@@ -918,18 +1004,18 @@ impl NamedDoc {
             let mut selector = written.clone();
             if let Some(last) = selector.last_mut().filter(|l| !l.ends_with(':')) {
                 last.push(':');
-                if let Ok(place) = self.find_at(&selector, headers, places) {
+                if let Ok(place) = self.find_at(&selector, headers, places, whole) {
                     return Ok(place);
                 }
             }
         }
-        let found = self.find_at(written, headers, places);
+        let found = self.find_at(written, headers, places, whole);
         let bare: Vec<String> = written.iter().map(|p| bare(p).to_owned()).collect();
         if found.is_ok() || bare == *written {
             return found;
         }
         // `Vec<T>` is the template itself, if `T` is its own parameter.
-        match self.find_at(&bare, headers, places) {
+        match self.find_at(&bare, headers, places, whole) {
             Ok(place) if place.has_parameters(written, headers) => Ok(place),
             _ => found,
         }
@@ -941,6 +1027,7 @@ impl NamedDoc {
         path: &[String],
         headers: &[Item],
         places: &'p Spots,
+        whole: bool,
     ) -> Result<&'p Spot, String> {
         let name = path.join("::");
         let missing = || format!("no `{name}` here to document");
@@ -981,6 +1068,9 @@ impl NamedDoc {
                 return Ok(place);
             }
         }
+        if whole {
+            return Err(missing());
+        }
         let found: Vec<_> = candidates
             .iter()
             .filter(|(p, _)| p.path.ends_with(path))
@@ -1002,7 +1092,7 @@ impl NamedDoc {
                 self.file, self.named.line, self.named.written
             )))
         };
-        let way = match self.find(headers, places) {
+        let way = match self.find(headers, places, false) {
             Ok(place) => &place.way,
             Err(why) => return refused(&why),
         };
@@ -1136,6 +1226,10 @@ fn text_signature(text: String) -> Signature {
 
 struct Walker<'a> {
     lang: Lang,
+    /// Which of the header's items are its.
+    part: Part,
+    /// Whether Objective-C may be in the header.
+    obj_c: bool,
     shown: &'a str,
     source: &'a str,
     /// The source without what the preprocessor takes from it, if it is
@@ -1179,8 +1273,9 @@ impl Walker<'_> {
             .unwrap_or_default()
     }
 
-    /// The comments that name what they document and are not above it.
-    fn named(&self) -> Vec<NamedDoc> {
+    /// The comments that name what they document, in order, but `None` for
+    /// one that is above it, and whether it is.
+    fn named(&self) -> Vec<(bool, Option<NamedDoc>)> {
         let taken = self.taken.borrow();
         let mut out = Vec::new();
         for named in &self.marks.named {
@@ -1191,15 +1286,13 @@ impl Walker<'_> {
             });
             let raw = self.source.get(from..to);
             let (false, Some(raw)) = (is_taken, raw) else {
+                out.push((is_taken, None));
                 continue;
             };
             let text = text::strip_own(raw, name, self.internal);
             let private = text::is_private(raw, name);
             let doc = self.doc(&text, Some(named.range), Of::Item(name));
-            if doc.is_none() && !private {
-                continue;
-            }
-            out.push(NamedDoc {
+            let read = (doc.is_some() || private).then(|| NamedDoc {
                 lang: self.lang,
                 file: self.shown.to_owned(),
                 scope: self.scope(named.line),
@@ -1207,6 +1300,7 @@ impl Walker<'_> {
                 doc: doc.unwrap_or_default(),
                 private,
             });
+            out.push((false, read));
         }
         out
     }
@@ -1215,9 +1309,9 @@ impl Walker<'_> {
     /// and where its runs are in the source, from the comment at
     /// `range` of the file if it is there, that of `of`.
     fn doc(&self, stripped: &str, range: Option<(usize, usize)>, of: Of<'_>) -> Option<Doc> {
-        let read = match self.lang {
-            Lang::ObjC => text::header_doc(stripped),
-            _ => Cow::Borrowed(stripped),
+        let read = match self.obj_c {
+            true => text::header_doc(stripped),
+            false => Cow::Borrowed(stripped),
         };
         let converted = text::convert(&read, self.lang.domain(), self.selectors.as_ref());
         if converted.docs.trim().is_empty() {
@@ -1328,6 +1422,20 @@ impl Walker<'_> {
             // A macro (`__BEGIN_DECLS`) or another file may open a linkage
             // block that holds declarations of this one.
             if kind != EntityKind::LinkageSpec && !self.in_header(&child) {
+                continue;
+            }
+            let is_obj_c = matches!(
+                kind,
+                EntityKind::ObjCInterfaceDecl
+                    | EntityKind::ObjCProtocolDecl
+                    | EntityKind::ObjCCategoryDecl
+            );
+            let is_own = match self.part {
+                Part::All => true,
+                Part::ObjC => is_obj_c,
+                Part::Rest => !is_obj_c,
+            };
+            if kind != EntityKind::LinkageSpec && !is_own {
                 continue;
             }
             match kind {
@@ -1458,7 +1566,7 @@ impl Walker<'_> {
     /// Objective-C header (`NS_ENUM`).
     fn in_header(&self, entity: &Entity) -> bool {
         in_header(entity)
-            || self.lang == Lang::ObjC
+            || self.obj_c
                 && entity.get_kind() == EntityKind::EnumDecl
                 && entity.get_location().is_some_and(|name| {
                     let used = name.get_expansion_location();
@@ -1486,7 +1594,7 @@ impl Walker<'_> {
         let mut item = Item::new(kind, full);
         item.signature = sig;
         let name = item.name().to_owned();
-        if self.lang == Lang::ObjC
+        if self.obj_c
             && item.kind != ItemKind::Macro
             && let Some(signature) = &mut item.signature
             && signature
@@ -1498,7 +1606,7 @@ impl Walker<'_> {
         }
         self.set_docs(&mut item, entity);
         item.location = self.location(entity);
-        if self.lang == Lang::ObjC {
+        if self.obj_c {
             item.deprecated = self.deprecated(entity);
         }
         item.visibility = match entity.get_accessibility() {
@@ -1649,7 +1757,7 @@ impl Walker<'_> {
         let mut full = path.to_vec();
         full.push(name);
         let mut sig = text::declaration(entity, Stop::Body);
-        if self.lang == Lang::ObjC {
+        if self.obj_c {
             self.typedef_first(entity, &mut sig);
         }
         let mut item = self.item(entity, ItemKind::Enum, full.clone(), sig);
