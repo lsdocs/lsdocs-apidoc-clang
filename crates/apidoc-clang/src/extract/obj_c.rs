@@ -4,9 +4,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use clang::{Availability, Entity, EntityKind, TranslationUnit};
-use lsdocs_apidoc::{DocNode, Item, ItemKind, Signature, Visibility};
+use lsdocs_apidoc::{DocNode, Item, ItemKind, RecordedNode, Signature, Visibility};
 
 use lsdocs_apidoc::index::split_name;
+use lsdocs_apidoc_plugin::GroupDocs;
 
 use super::{Lists, Walker, add_lists, in_header, take_docs};
 use crate::obj_c::{self, End, Reason};
@@ -264,7 +265,7 @@ pub(super) fn classes_first(items: &mut Vec<Item>) {
 /// Makes the references in comments that say which of a class's and an
 /// instance's method they mean (`+[Shape count]`) lead to that, and those
 /// to a category (`\ref Shape(Area)`) not to its class.
-pub(super) fn refer_exactly(items: &mut [Item]) {
+pub(super) fn refer_exactly(items: &mut [Item], groups: &mut [GroupDocs]) {
     let all = items.iter().flat_map(Item::walk);
     let categories: HashSet<String> = all
         .filter(|i| i.construct.as_deref() == Some("category"))
@@ -278,6 +279,9 @@ pub(super) fn refer_exactly(items: &mut [Item]) {
         .collect();
     if !(methods.is_empty() && categories.is_empty()) {
         refer(items, &methods, &categories);
+        for group in groups {
+            refer_in(&mut group.docs_nodes, &methods, &categories);
+        }
     }
 }
 
@@ -296,47 +300,52 @@ fn referred(original: &str) -> Option<&str> {
 
 fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
     for item in items {
-        for recorded in &mut item.docs_nodes {
-            if let DocNode::Role {
-                domain,
-                role,
-                target,
-                title,
-                ..
-            } = &mut recorded.node
-                && let Some(name) = referred(&recorded.original)
-                && categories.contains(name)
-            {
-                // It may be a comment of C++.
-                DOMAIN.clone_into(domain);
-                "category".clone_into(role);
-                name.clone_into(target);
-                title.take_if(|title| title == name);
-                continue;
-            }
-            let (target, title) = match &recorded.node {
-                DocNode::Role { target, title, .. } => (target, title.clone()),
-                DocNode::Mention { target, .. } => (target, None),
-                _ => continue,
-            };
-            if !obj_c::is_bracketed(target) {
-                continue;
-            }
-            let (kind, role) = match target.starts_with('+') {
-                true => (ItemKind::Function, "class-meth"),
-                false => (ItemKind::Method, "instance-meth"),
-            };
-            if methods.contains(&(kind, split_name(&obj_c::read_name(target)))) {
-                recorded.node = DocNode::Role {
-                    domain: DOMAIN.to_owned(),
-                    role: role.to_owned(),
-                    target: target.clone(),
-                    title,
-                };
-            }
-        }
+        refer_in(&mut item.docs_nodes, methods, categories);
         refer(&mut item.overloads, methods, categories);
         refer(&mut item.members, methods, categories);
+    }
+}
+
+/// [`refer`] in one comment, whose references are `nodes`.
+fn refer_in(nodes: &mut [RecordedNode], methods: &Methods, categories: &HashSet<String>) {
+    for recorded in nodes {
+        if let DocNode::Role {
+            domain,
+            role,
+            target,
+            title,
+            ..
+        } = &mut recorded.node
+            && let Some(name) = referred(&recorded.original)
+            && categories.contains(name)
+        {
+            // It may be a comment of C++.
+            DOMAIN.clone_into(domain);
+            "category".clone_into(role);
+            name.clone_into(target);
+            title.take_if(|title| title == name);
+            continue;
+        }
+        let (target, title) = match &recorded.node {
+            DocNode::Role { target, title, .. } => (target, title.clone()),
+            DocNode::Mention { target, .. } => (target, None),
+            _ => continue,
+        };
+        if !obj_c::is_bracketed(target) {
+            continue;
+        }
+        let (kind, role) = match target.starts_with('+') {
+            true => (ItemKind::Function, "class-meth"),
+            false => (ItemKind::Method, "instance-meth"),
+        };
+        if methods.contains(&(kind, split_name(&obj_c::read_name(target)))) {
+            recorded.node = DocNode::Role {
+                domain: DOMAIN.to_owned(),
+                role: role.to_owned(),
+                target: target.clone(),
+                title,
+            };
+        }
     }
 }
 

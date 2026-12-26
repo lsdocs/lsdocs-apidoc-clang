@@ -50,6 +50,20 @@ pub(crate) struct Marks {
     groups: Vec<((u32, u32), Vec<String>)>,
     /// The comments that name what they document.
     pub named: Vec<Named>,
+    /// The comments that define a group.
+    pub defined: Vec<Defined>,
+}
+
+/// A comment that defines a group.
+#[derive(Debug, Clone)]
+pub(crate) struct Defined {
+    pub name: String,
+    /// Which of those of its comment it is, from 0.
+    pub nth: usize,
+    /// Where the comment is in the header.
+    pub range: (usize, usize),
+    /// The line of the command, from 1.
+    pub line: u32,
 }
 
 /// A comment that names the item it documents.
@@ -378,7 +392,11 @@ fn opens(text: &str) -> bool {
         command(text),
         Some("defgroup" | "addtogroup" | "weakgroup" | "ingroup" | "name")
     );
-    text.starts_with("@{") || ends("@{") || text == "\\{" || groups && ends("\\{")
+    text.starts_with("@{")
+        || ends("@{")
+        || text == "\\{"
+        || groups && ends("\\{")
+        || text::group_defined(text).is_some_and(|group| group.opens)
 }
 
 /// Whether `text`, a line of a comment, has the brace that closes a group:
@@ -439,8 +457,20 @@ impl Marks {
                                 marks.hidden.push((start, ending(line)));
                             }
                         }
-                        Some("defgroup" | "addtogroup" | "weakgroup") => {
-                            defined.extend(words().take(1));
+                        Some(name) if text::GROUPS.contains(&name) => {
+                            let Some(group) = text::group_defined(text) else {
+                                continue;
+                            };
+                            let nth = defined.len();
+                            defined.push(group.name.to_owned());
+                            if conds.is_empty() {
+                                marks.defined.push(Defined {
+                                    name: group.name.to_owned(),
+                                    nth,
+                                    range: (from, to),
+                                    line,
+                                });
+                            }
                         }
                         Some("ingroup") => {
                             within.extend(words().filter(|w| w != "@{" && w != "\\{"));

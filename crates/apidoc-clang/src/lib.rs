@@ -110,7 +110,8 @@
 //!   on a line of its own puts the item in groups, and so does being
 //!   between the `@{` and `@}` of a `\defgroup` or `\addtogroup`.
 //!   `c:auto-group` and `cpp:auto-group` place them, each those of its
-//!   domain.
+//!   domain, after the title and text of the `\defgroup`, `\addtogroup` or
+//!   `\weakgroup`.
 //! - **The `c` domain:** directives `c:header`, `c:function`,
 //!   `c:struct`, `c:union`, `c:enum`, `c:enumerator`, `c:member`,
 //!   `c:variable` (alias `c:var`), `c:type-alias` (alias `c:type`) and
@@ -202,7 +203,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "5".to_owned()
+        "6".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
@@ -211,6 +212,7 @@ impl Family for Clang {
         Ok(Extracted {
             items: found.items,
             files: [found.files, found.looked_for].concat(),
+            groups: found.groups,
             diagnostics: found.diagnostics,
         })
     }

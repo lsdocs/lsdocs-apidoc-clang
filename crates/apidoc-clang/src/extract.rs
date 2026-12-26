@@ -25,7 +25,7 @@ use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
 use serde_json::Value;
 
-use lsdocs_apidoc_plugin::{Language, Run};
+use lsdocs_apidoc_plugin::{GroupDocs, Language, Run};
 
 use crate::Lang;
 use crate::marks::{Marks, Named, bare, may_name};
@@ -296,6 +296,8 @@ fn extension(path: &Path) -> &str {
 #[derive(Debug, Default)]
 pub(crate) struct Found {
     pub items: Vec<Item>,
+    /// What describes the groups.
+    pub groups: Vec<GroupDocs>,
     pub files: Vec<String>,
     /// The directories walked, and what is not there yet: a change to one
     /// is a reason to extract again.
@@ -632,6 +634,10 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             if !is_whole {
                 stand_in::forget_types(&mut item.members);
             }
+            // One for all its languages.
+            if parts.is_empty() {
+                found.groups.extend(walker.groups());
+            }
             comments.push(walker.named());
             parts.push(item);
         }
@@ -740,8 +746,12 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     }
     list_specializations(&mut found.items, "cpp", settings.internal);
     obj_c::list_categories(&mut found.items, settings.internal);
-    refer_to_labels(&mut found.items, &labels.into_inner());
-    obj_c::refer_exactly(&mut found.items);
+    let labels = labels.into_inner();
+    refer_to_labels(&mut found.items, &labels);
+    for group in &mut found.groups {
+        labels_in(&mut group.docs_nodes, &labels);
+    }
+    obj_c::refer_exactly(&mut found.items, &mut found.groups);
     Ok(found)
 }
 
@@ -789,23 +799,28 @@ fn errors(tu: &TranslationUnit, header: &Header) -> Vec<ParseError> {
 /// `labels` references to it.
 fn refer_to_labels(items: &mut [Item], labels: &BTreeSet<String>) {
     for item in items {
-        for recorded in &mut item.docs_nodes {
-            if let DocNode::Role {
-                domain,
-                role,
-                target,
-                ..
-            } = &mut recorded.node
-                // `#name` is an item's.
-                && !recorded.original.starts_with('#')
-                && labels.contains(target)
-            {
-                "std".clone_into(domain);
-                "ref".clone_into(role);
-            }
-        }
+        labels_in(&mut item.docs_nodes, labels);
         refer_to_labels(&mut item.overloads, labels);
         refer_to_labels(&mut item.members, labels);
+    }
+}
+
+/// [`refer_to_labels`] in one comment, whose references are `nodes`.
+fn labels_in(nodes: &mut [RecordedNode], labels: &BTreeSet<String>) {
+    for recorded in nodes {
+        if let DocNode::Role {
+            domain,
+            role,
+            target,
+            ..
+        } = &mut recorded.node
+            // `#name` is an item's.
+            && !recorded.original.starts_with('#')
+            && labels.contains(target)
+        {
+            "std".clone_into(domain);
+            "ref".clone_into(role);
+        }
     }
 }
 
@@ -1322,6 +1337,38 @@ impl Walker<'_> {
                 private,
             });
             out.push((false, read));
+        }
+        out
+    }
+
+    /// What the comments say that define a group.
+    fn groups(&self) -> Vec<GroupDocs> {
+        let mut out = Vec::new();
+        for defined in &self.marks.defined {
+            let (from, to) = defined.range;
+            let raw = self.source.get(from..to).unwrap_or_default();
+            let Some(comment) = text::group_comment(raw, defined.nth, self.internal) else {
+                continue;
+            };
+            let of = Of::Group(defined.nth);
+            let doc = self.doc(&comment.text, Some(defined.range), of);
+            if doc.is_none() && comment.title.is_empty() {
+                continue;
+            }
+            let Doc { text, nodes, map } = doc.unwrap_or_default();
+            out.push(GroupDocs {
+                name: defined.name.clone(),
+                title: Some(comment.title).filter(|t| !t.is_empty()),
+                docs: Some(text).filter(|t| !t.is_empty()),
+                docs_nodes: nodes,
+                docs_map: map,
+                scope: self.scope(defined.line),
+                location: Some(Location {
+                    file: self.shown.to_owned(),
+                    line: Some(defined.line),
+                }),
+                ..GroupDocs::default()
+            });
         }
         out
     }
