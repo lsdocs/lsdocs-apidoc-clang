@@ -434,9 +434,15 @@ fn named(entity: &Entity) -> Option<Named> {
     ) {
         return None;
     }
-    // One of clang's own: `instancetype`.
-    entity.get_location()?.get_expansion_location().file?;
     let name = entity.get_name()?;
+    // A word of Objective-C, though clang has it as a typedef of its own.
+    if matches!(name.as_str(), "instancetype" | "id" | "Class" | "SEL")
+        && entity
+            .get_location()
+            .is_none_or(|at| at.get_expansion_location().file.is_none())
+    {
+        return None;
+    }
     let mut target = path_of(entity);
     let last = target.pop()?;
     // `struct tag` in a function's parameters may be its first mention.

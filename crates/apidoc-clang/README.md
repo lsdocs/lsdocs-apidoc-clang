@@ -1,7 +1,7 @@
 # lsdocs-apidoc-clang
 
-The lsdocs plugin documenting C and C++ APIs from their headers, with
-libclang: the `apidoc-clang` builtin, with the `c` and `cpp` domains.
+The lsdocs plugin documenting C, C++ and Objective-C APIs from their headers, with
+libclang: the `apidoc-clang` builtin, with the `c`, `cpp` and `obj-c` domains.
 What it documents, its options and its domains are in the lsdocs
 documentation (https://lsdocs.github.io/plugins/#apidoc-clang).
 
