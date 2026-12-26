@@ -1079,6 +1079,9 @@ const ELSEWHERE: [&str; 8] = [
     "name",
 ];
 
+/// The commands that define a group.
+pub(crate) const GROUPS: [&str; 3] = ["defgroup", "addtogroup", "weakgroup"];
+
 /// The commands that start a line saying nothing of the item: its groups.
 /// Those naming it ([`naming`]) are left out already.
 const NO_PROSE: [&str; 3] = ["ingroup", "group", "headerfile"];
@@ -1130,6 +1133,8 @@ pub(crate) enum Of<'a> {
     Item(Option<&'a str>),
     /// Its file (see [`file_comment`]).
     File,
+    /// The group it defines.
+    Group,
 }
 
 /// The text of a comment without its markers, and where it is in it.
@@ -1160,9 +1165,14 @@ impl Stripped {
     fn read(raw: &str, of: Of<'_>, internal: bool) -> Self {
         let own = match of {
             Of::Item(name) => Own::read(raw, name),
-            Of::File => {
+            Of::File | Of::Group => {
                 let mut lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
-                let Some(at) = lines.iter().position(|(_, l)| is_file_line(l)) else {
+                let mut code = Code::default();
+                let is_first = |(_, line): &Line<'_>| match of {
+                    Of::Group => !code.holds(line) && group_defined(line).is_some(),
+                    _ => is_file_line(line),
+                };
+                let Some(at) = lines.iter().position(is_first) else {
                     return Self::default();
                 };
                 lines.remove(at);
@@ -1925,6 +1935,24 @@ pub(crate) fn file_comment(source: &str, internal: bool) -> Option<(String, (usi
     let range = (starts[start], starts[end] + lines[end].len());
     let text = Stripped::read(source.get(range.0..range.1)?, Of::File, internal).text;
     (!text.is_empty()).then_some((text, range))
+}
+
+/// The name and the title of the group that `line` of a comment defines.
+pub(crate) fn group_defined(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let command = command(line).filter(|c| GROUPS.contains(c))?;
+    let rest = line[1 + command.len()..].trim_start();
+    let (name, title) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let title = title.trim();
+    // The brace that opens it may be on its line.
+    let brace = ["@{", "\\{"].iter().find_map(|b| title.strip_suffix(b));
+    let title = brace.map_or(title, str::trim_end);
+    (!name.is_empty() && !matches!(name, "@{" | "\\{")).then_some((name, title))
+}
+
+/// The text of the comment `raw` that defines a group.
+pub(crate) fn group_text(raw: &str, internal: bool) -> String {
+    Stripped::read(raw, Of::Group, internal).text
 }
 
 /// Whether `line`, without comment markers, is a `@file` command.

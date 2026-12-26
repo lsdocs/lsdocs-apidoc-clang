@@ -431,3 +431,99 @@ fn named_overloads_as_declared() {
     assert_eq!(docs_of("g"), [Some("G."), None]);
     assert_eq!(docs_of("k"), [None, Some("K.")]);
 }
+
+/// The name, title and text of each group described in `source`.
+fn described(source: &str) -> Vec<(String, String, String)> {
+    let dir = Headers::new("described", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    for group in &found.groups {
+        let docs = group.docs.as_deref().unwrap_or_default();
+        for span in &group.docs_map {
+            let text = &docs[span.text[0] as usize..span.text[1] as usize];
+            let from = &source[span.source[0] as usize..span.source[1] as usize];
+            // A reference is a token in the text.
+            assert!(
+                text == from || text.starts_with('\u{e000}'),
+                "{text:?} {from:?}"
+            );
+        }
+        assert_eq!(group.docs_map.is_empty(), docs.is_empty());
+    }
+    let groups = found.groups.into_iter();
+    let texts = groups.map(|g| {
+        (
+            g.name,
+            g.title.unwrap_or_default(),
+            g.docs.unwrap_or_default(),
+        )
+    });
+    texts.collect()
+}
+
+#[test]
+fn comments_that_define_a_group_describe_it() {
+    let one = |title: &str, text: &str| vec![("io".into(), title.into(), text.into())];
+    for (source, expected) in [
+        (
+            "/** \\defgroup io Input and output\n * Reads.\n *\n * Writes.\n * @{ */\nint a;\n/** @} */",
+            one("Input and output", "Reads.\n\nWrites."),
+        ),
+        (
+            "/// \\brief Reads.\n/// @defgroup io\n/// More.",
+            one("", "\\brief Reads.\nMore."),
+        ),
+        (
+            "/** \\addtogroup io IO @{ */\nint a;\n/** @} */",
+            one("IO", ""),
+        ),
+        (
+            "/** \\weakgroup io IO \\{ */\nint a;\n/** \\} */",
+            one("IO", ""),
+        ),
+        // It says nothing.
+        ("/** \\addtogroup io\n * @{ */\nint a;\n/** @} */", vec![]),
+        ("/** \\addtogroup io @{ */\nint a;\n/** @} */", vec![]),
+        ("/** \\defgroup */\nint a;", vec![]),
+        (
+            "/** \\code\n * \\defgroup io IO\n * \\endcode */\nint a;",
+            vec![],
+        ),
+        (
+            "/** \\cond X */\n/** \\defgroup io IO */\n/** \\endcond */\nint a;",
+            vec![],
+        ),
+        ("#if 0\n/** \\defgroup io IO */\n#endif\nint a;", vec![]),
+        // Its internal text, and the comment of the item below it.
+        (
+            "/** \\defgroup io IO\n * Text.\n * \\internal\n * Secret. */\n/** A. */\nint a;",
+            one("IO", "Text."),
+        ),
+        (
+            "/** \\defgroup io IO\n * \\code\n * \\defgroup x X\n * \\endcode */\nint a;",
+            one("IO", "\\code\n\\defgroup x X\n\\endcode"),
+        ),
+        (
+            "/** \\defgroup io IO\n * Text.\n */\n/** \\defgroup net Net\n * Other. */\nint a;",
+            vec![
+                ("io".into(), "IO".into(), "Text.".into()),
+                ("net".into(), "Net".into(), "Other.".into()),
+            ],
+        ),
+    ] {
+        assert_eq!(described(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn names_in_a_groups_text() {
+    let source = "namespace ns {\n/** \\defgroup io IO\n * See \\ref read. */\nvoid read();\n}\n";
+    let dir = Headers::new("group-names", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    let [group] = &found.groups[..] else {
+        panic!("{:?}", found.groups)
+    };
+    assert_eq!(group.scope, ["ns"]);
+    assert_eq!(group.docs_nodes.len(), 1);
+    let location = group.location.as_ref().unwrap();
+    assert_eq!((location.file.as_str(), location.line), ("./a.hpp", Some(2)));
+}

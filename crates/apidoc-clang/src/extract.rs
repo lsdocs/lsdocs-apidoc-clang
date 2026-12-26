@@ -25,7 +25,7 @@ use lsdocs_plugin_sdk::protocol::{Diagnostic, Severity};
 use serde::Deserialize;
 use serde_json::Value;
 
-use lsdocs_apidoc_plugin::{Language, Run};
+use lsdocs_apidoc_plugin::{GroupDocs, Language, Run};
 
 use crate::Lang;
 use crate::marks::{Marks, Named, bare, may_name};
@@ -296,6 +296,8 @@ fn extension(path: &Path) -> &str {
 #[derive(Debug, Default)]
 pub(crate) struct Found {
     pub items: Vec<Item>,
+    /// What describes the groups.
+    pub groups: Vec<GroupDocs>,
     pub files: Vec<String>,
     /// The directories walked, and what is not there yet: a change to one
     /// is a reason to extract again.
@@ -631,6 +633,10 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             }
             if !is_whole {
                 stand_in::forget_types(&mut item.members);
+            }
+            // One for all its languages.
+            if parts.is_empty() {
+                found.groups.extend(walker.groups());
             }
             comments.push(walker.named());
             parts.push(item);
@@ -1322,6 +1328,41 @@ impl Walker<'_> {
                 private,
             });
             out.push((false, read));
+        }
+        out
+    }
+
+    /// What the comments say that define a group. One comment tells of the
+    /// first it names.
+    fn groups(&self) -> Vec<GroupDocs> {
+        let mut out: Vec<GroupDocs> = Vec::new();
+        let mut last = None;
+        for defined in &self.marks.defined {
+            let (from, to) = defined.range;
+            let is_first = last.replace(defined.range) != Some(defined.range);
+            let raw = self.source.get(from..to).unwrap_or_default();
+            let text = match is_first {
+                true => text::group_text(raw, self.internal),
+                false => String::new(),
+            };
+            let doc = self.doc(&text, Some(defined.range), Of::Group);
+            if doc.is_none() && defined.title.is_empty() {
+                continue;
+            }
+            let Doc { text, nodes, map } = doc.unwrap_or_default();
+            out.push(GroupDocs {
+                name: defined.name.clone(),
+                title: Some(defined.title.clone()).filter(|t| !t.is_empty()),
+                docs: Some(text).filter(|t| !t.is_empty()),
+                docs_nodes: nodes,
+                docs_map: map,
+                scope: self.scope(defined.line),
+                location: Some(Location {
+                    file: self.shown.to_owned(),
+                    line: Some(defined.line),
+                }),
+                ..GroupDocs::default()
+            });
         }
         out
     }

@@ -145,8 +145,9 @@ double to_mm(double px);
 /** @} */
 ```
 
-A group has a name only: the title and text of a `\defgroup` are not shown.
-The comment that defines a group is no item's, nor is one with `\file`,
+The title and text of a `\defgroup`, `\addtogroup` or `\weakgroup` are shown before
+the group's items; `:no-text:` leaves them out. If several comments give one, it
+is that of the first header by path. The comment that defines a group is no item's, nor is one with `\file`,
 `\dir`, `\page`, `\mainpage` or `\name`, even right above a declaration
 or its comment.
 
