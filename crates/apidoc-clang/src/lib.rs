@@ -203,7 +203,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "6".to_owned()
+        "7".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
@@ -416,6 +416,7 @@ fn vocabulary(lang: Lang) -> Vocabulary {
                     "enum",
                     "enum-class",
                     "enum-struct",
+                    "protocol",
                 ],
             ),
             role("concept", &["concept"]),
@@ -423,15 +424,12 @@ fn vocabulary(lang: Lang) -> Vocabulary {
             role("obj", &[]),
         ]);
     } else {
-        roles.extend([
-            role("struct", &["struct"]),
-            role("union", &["union"]),
-            role("enum", &["enum"]),
-            role("enumerator", &["enumerator"]),
-        ]);
+        let mut enums = vec!["enum"];
         let mut types = vec!["type", "struct", "union", "enum"];
         if lang == Lang::ObjC {
-            types.extend(["class", "protocol"]);
+            // Those of C++ too, which it falls back to.
+            enums.extend(["enum-class", "enum-struct"]);
+            types.extend(["class", "protocol", "enum-class", "enum-struct"]);
             // Of the constructs of one kind, the first is what an item is
             // that names none.
             constructs.extend([
@@ -454,7 +452,14 @@ fn vocabulary(lang: Lang) -> Vocabulary {
                 role("ivar", &["ivar"]),
             ]);
         }
-        roles.extend([role("type", &types), role("obj", &[])]);
+        roles.extend([
+            role("struct", &["struct"]),
+            role("union", &["union"]),
+            role("enum", &enums),
+            role("enumerator", &["enumerator"]),
+            role("type", &types),
+            role("obj", &[]),
+        ]);
     }
     Vocabulary {
         constructs,

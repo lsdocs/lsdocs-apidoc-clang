@@ -327,8 +327,8 @@ auto o() -> Id;
         ("f", "auto f(int n) -> decltype(n)"),
         ("S::g", "auto g(T t) const -> decltype(t)"),
         ("S::h", "void h() const requires Shape<T>"),
-        ("S::S<T>", "S(int n) requires Shape<T>"),
-        ("S::~S<T>", "~S() requires Shape<T>"),
+        ("S::S", "S(int n) requires Shape<T>"),
+        ("S::~S", "~S() requires Shape<T>"),
         ("S::i", "static auto i() -> decltype(Id{})"),
         ("S::operator()", "auto operator()(T t) -> decltype(t)"),
         ("j", "int j()"),
@@ -341,6 +341,161 @@ auto o() -> Id;
     }
     // What is added has its links.
     assert_eq!(linked(&found.items, "S::i"), ["Id -> Id (type)"]);
+}
+
+/// A `{` after `requires` may be that of a requires-expression, or of the
+/// body.
+#[test]
+fn requires_expressions() {
+    let header = "\
+template <class T> concept Shape = true;
+template <class T> requires requires(T x) { x + 1; } int a(T t);
+template <class T> requires requires { typename T::x; } int b(T t) { return 1; }
+template <class T> requires Shape<T> && requires(T x) { { x + 1 } -> Shape; x.y(); } void c(T t);
+template <class T> requires (sizeof(T) > 1) void d(T t) { { return; } }
+template <class T> void e(T t) requires requires(T x) { x + 1; };
+template <class T> void f(T t) requires requires(T x) { x + 1; } { return; }
+template <class T> void g(T t) requires Shape<T> || requires(T x) {
+  x + 1;
+}
+{ return; }
+template <class T> void h(T t) requires (sizeof(T) > 1) { return; }
+template <class T> requires requires(T x) { x + 1; } struct R {
+  /** One. */
+  R(int n) requires requires(T x) { x + 2; } : x(n) {}
+  /** Two. */
+  auto i() -> decltype(1) requires requires(T x) { x + 3; } { return x; }
+  int x;
+};
+template <class T> requires requires(T x) { x + 1; } int v = 1;
+template <class T> constexpr bool w = requires(T x) { x + 1; };
+int last();
+";
+    let dir = Headers::new("requires-expressions", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (path, expected) in [
+        (
+            "a",
+            "template <class T>\nrequires requires(T x) { x + 1; } int a(T t)",
+        ),
+        (
+            "b",
+            "template <class T>\nrequires requires { typename T::x; } int b(T t)",
+        ),
+        (
+            "c",
+            "template <class T>\nrequires Shape<T> && requires(T x) { { x + 1 } -> Shape; x.y(); } void c(T t)",
+        ),
+        (
+            "d",
+            "template <class T>\nrequires (sizeof(T) > 1) void d(T t)",
+        ),
+        (
+            "e",
+            "template <class T>\nvoid e(T t) requires requires(T x) { x + 1; }",
+        ),
+        (
+            "f",
+            "template <class T>\nvoid f(T t) requires requires(T x) { x + 1; }",
+        ),
+        (
+            "g",
+            "template <class T>\nvoid g(T t) requires Shape<T> || requires(T x) { x + 1; }",
+        ),
+        (
+            "h",
+            "template <class T>\nvoid h(T t) requires (sizeof(T) > 1)",
+        ),
+        (
+            "R",
+            "template <class T>\nrequires requires(T x) { x + 1; } struct R",
+        ),
+        ("R::R", "R(int n) requires requires(T x) { x + 2; }"),
+        (
+            "R::i",
+            "auto i() -> decltype(1) requires requires(T x) { x + 3; }",
+        ),
+        (
+            "v",
+            "template <class T>\nrequires requires(T x) { x + 1; } int v = 1",
+        ),
+        (
+            "w",
+            "template <class T>\nconstexpr bool w = requires(T x) { ... }",
+        ),
+        ("last", "int last()"),
+    ] {
+        let signature = Lang::Cpp.signature(find(&found.items, path));
+        assert_eq!(signature, expected, "{path}");
+    }
+}
+
+/// `&&` before `requires` may be a part of a type, or say on what a method is
+/// called.
+#[test]
+fn requires_after_references() {
+    let header = "\
+template <class T> concept C = true;
+template <bool B> struct E {};
+template <class T> struct Box {
+  T v;
+  constexpr T&& a() && requires C<T> { int n = 1; return static_cast<T&&>(v); }
+  auto b() && requires C<T> { return 1; }
+  constexpr T&& c() && requires (sizeof(T) > 1) { return static_cast<T&&>(v); }
+  decltype(auto) d() && requires C<T> { return 1; }
+  T&& e() && requires C<T> { return static_cast<T&&>(v); }
+  auto f() && requires requires(T x) { x + 1; } { return 1; }
+  constexpr Box& operator=(int) && requires C<T> { return *this; }
+  constexpr bool operator==(int) && requires C<T> { return true; }
+  constexpr bool operator<(int) && requires C<T> { return true; }
+};
+template <class T> constexpr auto g(T t) -> T&& requires C<T> { return t; }
+template <class T> requires C<T> constexpr T&& h(T t) requires C<T> { return t; }
+template <class T> requires (sizeof(T) > 1) auto i(T t) -> T&& requires C<T> { return t; }
+template <class T = int> requires requires(T x) { x + 1; } int j = 1;
+template <class T> auto k(T t) requires C<E<requires { sizeof(T); }>> { return t; }
+template <class T> auto l(T t) requires C<T> && (!requires(T x) { x + 1; } || C<T>) { return t; }
+";
+    let dir = Headers::new("requires-references", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (path, expected) in [
+        ("Box::a", "constexpr T&& a() && requires C<T>"),
+        ("Box::b", "auto b() && requires C<T>"),
+        ("Box::c", "constexpr T&& c() && requires (sizeof(T) > 1)"),
+        ("Box::d", "decltype(auto) d() && requires C<T>"),
+        ("Box::e", "T&& e() && requires C<T>"),
+        ("Box::f", "auto f() && requires requires(T x) { x + 1; }"),
+        (
+            "Box::operator=",
+            "constexpr Box& operator=(int) && requires C<T>",
+        ),
+        (
+            "Box::operator==",
+            "constexpr bool operator==(int) && requires C<T>",
+        ),
+        (
+            "Box::operator<",
+            "constexpr bool operator<(int) && requires C<T>",
+        ),
+        ("g", "constexpr auto g(T t) -> T&& requires C<T>"),
+        ("h", "requires C<T> constexpr T&& h(T t) requires C<T>"),
+        (
+            "i",
+            "requires (sizeof(T) > 1) auto i(T t) -> T&& requires C<T>",
+        ),
+        ("j", "requires requires(T x) { x + 1; } int j = 1"),
+        ("k", "auto k(T t) requires C<E<requires { sizeof(T); }>>"),
+        (
+            "l",
+            "auto l(T t) requires C<T> && (!requires(T x) { x + 1; } || C<T>)",
+        ),
+    ] {
+        let signature = Lang::Cpp.signature(find(&found.items, path));
+        let shown = signature.lines().last().unwrap();
+        assert_eq!(shown, expected, "{path}");
+    }
 }
 
 /// A macro may hold the body of a function, or the `;` after it.
