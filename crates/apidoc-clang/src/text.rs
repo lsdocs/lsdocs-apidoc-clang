@@ -1,9 +1,10 @@
 //! Declarations as written, and the references in Doxygen comments.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::extract::{declares_concept, may_be_concept, path_of};
 use crate::marks::{may_name, naming};
+use crate::obj_c::is_bracketed;
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
 use clang::{Entity, EntityKind, EntityVisitResult};
@@ -1105,10 +1106,12 @@ struct Taken {
 /// [`DocNode::Mention`]. Everything else stays: sections
 /// (`\param`, `@return`, ...) are the docstring parser's, and markup
 /// (`\c`, `\code`) the markup parser's. Code is left as written: in
-/// backticks, fences, `\code` and `\verbatim`.
-pub(crate) fn convert(text: &str, domain: &str) -> Converted {
+/// backticks, fences, `\code` and `\verbatim`. In Objective-C, a name may
+/// also be one of its methods, of which `selectors` are known.
+pub(crate) fn convert(text: &str, domain: &str, selectors: Option<&BTreeSet<String>>) -> Converted {
     let mut b = Builder {
         domain,
+        selectors,
         out: Converted::default(),
     };
     let mut code = Code::default();
@@ -1226,9 +1229,9 @@ const TEXT_AFTER: [&str; 36] = [
 ];
 
 /// The name `word`, without its punctuation, starts with if it is one that
-/// Doxygen makes a link of: `name()`, `::name`, `a::b`, `a::b(int)`.
-fn mentioned(word: &str) -> Option<&str> {
-    let (name, _) = split_punct(word);
+/// Doxygen makes a link of: `name()`, `::name`, `a::b`, `a::b(int)`; `name`
+/// is it without the punctuation. A `selector` may be in it.
+fn mentioned(name: &str, selector: bool) -> Option<&str> {
     let name = match name.find('(') {
         Some(at) if &name[at..] != "()" => &name[..at],
         _ => name,
@@ -1237,7 +1240,9 @@ fn mentioned(word: &str) -> Option<&str> {
     let is_part = |part: &str| {
         let part = part.strip_prefix('~').unwrap_or(part);
         part.starts_with(|c: char| c.is_alphabetic() || c == '_')
-            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || selector && c == ':')
     };
     ((path.len() < name.len() || path.contains("::"))
         && path
@@ -1398,6 +1403,8 @@ fn has_command(line: &str, name: &str) -> bool {
 /// What [`convert`] builds.
 struct Builder<'a> {
     domain: &'a str,
+    /// The selectors a name may end in, in Objective-C.
+    selectors: Option<&'a BTreeSet<String>>,
     out: Converted,
 }
 
@@ -1446,7 +1453,18 @@ impl Builder<'_> {
         let mut words: Vec<(usize, &str)> = Vec::new();
         let mut at = 0;
         for word in line.split([' ', '\n']) {
-            words.push((at, word));
+            // `-[Shape drawIn:at:]` is one word.
+            match words.last_mut() {
+                Some((from, last))
+                    if self.selectors.is_some()
+                        && is_bracketed(last.trim_start_matches('('))
+                        && !last.contains(']')
+                        && word.contains(']') =>
+                {
+                    *last = &line[*from..at + word.len()];
+                }
+                _ => words.push((at, word)),
+            }
             at += word.len() + 1;
         }
         let names = !lists_names(line);
@@ -1471,7 +1489,7 @@ impl Builder<'_> {
             let found = self.construct(line, &words, i).or_else(|| {
                 let taken = i > 0
                     && command(words[i - 1].1).is_some_and(|name| !TEXT_AFTER.contains(&name));
-                let name = mentioned(word).filter(|_| names && !taken)?;
+                let name = self.mention(word).filter(|_| names && !taken)?;
                 let node = DocNode::Mention {
                     domain: self.domain.to_owned(),
                     target: name.trim_start_matches("::").to_owned(),
@@ -1489,6 +1507,33 @@ impl Builder<'_> {
             i += used;
         }
         self.plain(&line[run..], line_at + run);
+    }
+
+    /// `word` without its trailing punctuation, which the last `:` of a
+    /// selector is not: `drawIn:at:`, or `drawIn:` if that is known.
+    fn name<'w>(&self, word: &'w str) -> &'w str {
+        let (name, rest) = split_punct(word);
+        let Some(selectors) = self.selectors.filter(|_| rest.starts_with(':')) else {
+            return name;
+        };
+        let whole = &word[..=name.len()];
+        let selector = whole.rsplit("::").next().unwrap_or(whole);
+        let selector = selector.rsplit('.').next().unwrap_or(selector);
+        let inner = selector.trim_end_matches(':');
+        match inner.contains(':') || selectors.contains(selector) {
+            true => whole,
+            false => name,
+        }
+    }
+
+    /// The name `word` starts with, if it is to be a link (see
+    /// [`mentioned`]).
+    fn mention<'w>(&self, word: &'w str) -> Option<&'w str> {
+        if self.selectors.is_some() && is_bracketed(word) {
+            let end = word.find(']')? + 1;
+            return word.contains(' ').then_some(&word[..end]);
+        }
+        mentioned(self.name(word), self.selectors.is_some())
     }
 
     /// The construct the word `words[i]` starts: where it ends in `line`,
@@ -1515,7 +1560,7 @@ impl Builder<'_> {
         };
         match (command, argument) {
             (Some("ref"), Some(&(at, arg))) => {
-                let (name, _) = split_punct(arg);
+                let name = self.name(arg);
                 if name.is_empty() {
                     return None;
                 }
@@ -1558,7 +1603,7 @@ impl Builder<'_> {
                 if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                     return None;
                 }
-                let (name, _) = split_punct(name);
+                let name = self.name(name);
                 // `#move(Vec, bool)`: its parameters are text after it.
                 let name = match name.split_once('(') {
                     Some((before, inside)) if !inside.contains(')') => before,
@@ -1844,6 +1889,7 @@ mod tests {
         let converted = convert(
             "Use \\c foo and @ref Baz. (see \\ref g)\nSee #VEC_MAX or `#x`.\n@param x - The x.",
             "c",
+            None,
         );
         let t = placeholder;
         assert_eq!(

@@ -1076,7 +1076,7 @@ fn names_are_mentions() {
             &[],
         ),
     ] {
-        let converted = super::text::convert(text, "c");
+        let converted = super::text::convert(text, "c", None);
         let mut docs = converted.docs.clone();
         let mut found = Vec::new();
         for (i, node) in converted.nodes.iter().enumerate() {
@@ -1253,7 +1253,7 @@ fn references_to_labels() {
 fn many_open_links_are_read_fast() {
     let text = "See \\link a b\n".repeat(4000);
     let start = std::time::Instant::now();
-    let converted = super::text::convert(&text, "c");
+    let converted = super::text::convert(&text, "c", None);
     assert!(converted.nodes.is_empty());
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }

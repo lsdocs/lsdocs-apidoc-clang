@@ -531,3 +531,268 @@ void f(A *a, id<P> p);
     assert_eq!(linked("B::new"), [""; 0]);
     assert_eq!(linked("f"), [a, p]);
 }
+
+const NAMES: &str = "\
+#import <Foundation/Foundation.h>
+@protocol Shape
+- (void)only;
+@end
+@interface Shape : NSObject
+@property int count;
+- (void)drawIn:(CGRect)r at:(int)n;
+- (int)count;
++ (int)count;
++ (instancetype)make;
+@end
+void ShapeDraw(Shape *shape);
+";
+
+const ALL: &str = "```{obj-c:auto-header} a.h\n```\n\n";
+
+/// The links of the last paragraph of `out`'s first page, and what is wrong
+/// with the page.
+fn last_links(out: &TestRun) -> (Vec<String>, Vec<String>) {
+    let (document, own) = (&out.documents[0].0, &out.documents[0].1);
+    let last = document.children.last().unwrap();
+    let mut texts: Vec<String> = own.iter().map(|d| d.message.clone()).collect();
+    texts.extend(out.project_diagnostics.iter().map(|d| d.message.clone()));
+    (links(std::slice::from_ref(last)), texts)
+}
+
+#[tokio::test]
+async fn names_of_methods() {
+    let (dir, _) = read("obj-c-names", &[("a.h", NAMES)]);
+    let forms = [
+        "Shape.drawIn:at:",
+        "Shape::drawIn:at:",
+        "-[Shape drawIn:at:]",
+        "-[Shape(Area) drawIn:at:]",
+    ];
+    let to = "#obj-c.Shape.drawIn:at:";
+    for form in forms {
+        for domain in ["obj-c", "obj-cpp"] {
+            let md = format!("{ALL}{{{domain}:meth}}`{form}` {{obj-c:meth}}`~{form}`\n");
+            let rst = format!(
+                ".. obj-c:auto-header:: a.h\n\n:{domain}:meth:`{form}` :obj-c:meth:`~{form}`\n"
+            );
+            for (page, text) in [("a.md", md), ("a.rst", rst)] {
+                let out = build(&dir.0, settings(&dir), &[(page, &text)]).await;
+                let expected = [format!("{form} -> {to}"), format!("drawIn:at: -> {to}")];
+                assert_eq!(last_links(&out), (expected.to_vec(), vec![]), "{text}");
+            }
+        }
+        for (page, text) in [
+            ("a.md", format!("```{{obj-c:auto-method}} {form}\n```\n")),
+            ("a.rst", format!(".. obj-c:auto-method:: {form}\n")),
+        ] {
+            let out = build(&dir.0, settings(&dir), &[(page, &text)]).await;
+            assert_eq!(
+                targets(&out),
+                [format!("obj-c method Shape.drawIn:at: -> {page}{to}")],
+                "{text}"
+            );
+            assert_eq!(last_links(&out).1, [""; 0]);
+        }
+    }
+    // A class method, and a function, whose link has parentheses.
+    let text = format!("{ALL}{{obj-c:meth}}`+[Shape make]` {{obj-c:func}}`ShapeDraw`\n");
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let expected = [
+        "+[Shape make] -> #obj-c.Shape.make",
+        "ShapeDraw() -> #obj-c.ShapeDraw",
+    ];
+    assert_eq!(last_links(&out).0, expected);
+}
+
+/// Each has an anchor of its own, and a role that finds it.
+#[tokio::test]
+async fn items_of_one_name() {
+    let (dir, _) = read("obj-c-one-name", &[("a.h", NAMES)]);
+    let roles = [
+        "{obj-c:protocol}`Shape`",
+        "{obj-c:class}`Shape`",
+        "{obj-c:prop}`Shape.count`",
+        "{obj-c:instance-meth}`Shape.count`",
+        "{obj-c:class-meth}`Shape.count`",
+        "{obj-c:meth}`Shape.count`",
+        "{obj-c:meth}`Shape.only`",
+    ];
+    let text = format!("{ALL}{}\n", roles.join(" "));
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let (found, problems) = last_links(&out);
+    assert_eq!(problems, [""; 0]);
+    let mut anchors: Vec<&str> = found
+        .iter()
+        .map(|l| l.split_once(" -> #").unwrap().1)
+        .collect();
+    // Of both methods, the one declared first.
+    assert_eq!(anchors[5], anchors[3]);
+    anchors.remove(5);
+    let unique: std::collections::BTreeSet<_> = anchors.iter().collect();
+    assert_eq!(unique.len(), 6, "{found:?}");
+    let targets = targets(&out);
+    for (kind, at) in ["protocol", "class", "property", "method", "class-method"]
+        .iter()
+        .zip(&anchors)
+    {
+        let end = format!("a.md#{at}");
+        let of = targets.iter().find(|t| t.ends_with(&end));
+        let of = of.unwrap_or_else(|| panic!("no {end}: {targets:#?}"));
+        assert!(of.starts_with(&format!("obj-c {kind} ")), "{of}");
+    }
+}
+
+/// Doc comments name methods as code and as Doxygen do.
+#[tokio::test]
+async fn references_in_obj_c_comments() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/// See \\ref -[A go:to:], \\link +[A make] making\\endlink or #ShapeDraw.
+///
+/// Also -[A go:to:], (+[A make]), A::go:to:, #A and -[Missing it].
+@interface A : NSObject
+/// Like #go:to: or #go: with 1. The first, #go: is short; \\ref go:to:.
+/// Not #make: as that has no parameter.
+- (void)go:(int)a;
+- (void)go:(int)a to:(int)b;
++ (instancetype)make;
+@end
+void ShapeDraw(A *a);
+";
+    let (dir, found) = read("obj-c-references", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let out = build(&dir.0, settings(&dir), &[("a.md", ALL)]).await;
+    assert_eq!(last_links(&out).1, [""; 0]);
+    let children = &out.documents[0].0.children;
+    let of_docs: Vec<String> = links(children)
+        .into_iter()
+        .filter(|l| !l.starts_with("NSObject") && !l.starts_with("A ->"))
+        .collect();
+    let to = "#obj-c.A.go:to:";
+    assert_eq!(
+        of_docs,
+        [
+            format!("-[A go:to:] -> {to}"),
+            "making -> #obj-c.A.make".to_owned(),
+            "ShapeDraw -> #obj-c.ShapeDraw".to_owned(),
+            format!("-[A go:to:] -> {to}"),
+            "+[A make] -> #obj-c.A.make".to_owned(),
+            format!("A::go:to: -> {to}"),
+            format!("go:to: -> {to}"),
+            "go: -> #obj-c.A.go:".to_owned(),
+            "go: -> #obj-c.A.go:".to_owned(),
+            format!("go:to: -> {to}"),
+            "make -> #obj-c.A.make".to_owned(),
+        ]
+    );
+    let text = plain_text(children);
+    for part in [
+        ", (+[A make]), ",
+        "and -[Missing it].",
+        "or go: with 1.",
+        "Not make: as that",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn comments_that_name_obj_c_items() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@protocol A
+- (int)count;
+@end
+@interface A : NSObject {
+  int kept;
+}
+@property int size;
+@property int width;
+- (void)go:(int)a to:(int)b;
+- (void)go:(int)a;
+- (int)count;
++ (int)count;
+@end
+/** \\protocol A
+ * A protocol. */
+/** \\class A
+ * A class. */
+/** \\property A::size
+ * A size. */
+/** \\property int A::width
+ * A width. */
+/** \\fn -[A go:to:]
+ * Goes to. */
+/** \\fn - (void)go:(int)a
+ * Goes. */
+/** \\fn +[A count]
+ * Counts all. */
+/** \\var A::kept
+ * Kept. */
+";
+    let (_dir, found) = read("obj-c-naming", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let docs: Vec<(&str, Option<&str>)> = found.items[0]
+        .members
+        .iter()
+        .flat_map(Item::walk)
+        .map(|i| (i.name(), i.docs.as_deref()))
+        .collect();
+    assert_eq!(
+        docs,
+        [
+            ("A", Some("A protocol.")),
+            ("count", None),
+            ("A", Some("A class.")),
+            ("kept", Some("Kept.")),
+            ("size", Some("A size.")),
+            ("width", Some("A width.")),
+            ("go:to:", Some("Goes to.")),
+            ("go:", Some("Goes.")),
+            ("count", None),
+            ("count", Some("Counts all.")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn methods_by_hand() {
+    let text = "\
+::::{obj-c:class} @interface Shape : NSObject <Drawable>
+```{obj-c:method} - (void)drawIn:(CGRect)r at:(int)n NS_SWIFT_NAME(draw(in:at:))
+```
+```{obj-c:class-method} + (instancetype)make;
+```
+```{obj-c:property} @property (nonatomic, copy) NSString *name API_AVAILABLE(ios(13.0))
+```
+```{obj-c:property} @property (copy) void (^done)(BOOL ok)
+```
+```{obj-c:ivar} int sides
+```
+::::
+```{obj-c:protocol} Drawable
+```
+```{obj-c:function} void ShapeDraw(Shape *shape)
+```
+";
+    let dir = Headers::new("obj-c-by-hand", &[]);
+    let out = build(&dir.0, json!({"paths": []}), &[("a.md", text)]).await;
+    assert_eq!(last_links(&out).1, [""; 0]);
+    let names: Vec<String> = targets(&out)
+        .iter()
+        .map(|t| t.split(" -> ").next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "obj-c class Shape",
+            "obj-c method Shape.drawIn:at:",
+            "obj-c class-method Shape.make",
+            "obj-c property Shape.name",
+            "obj-c property Shape.done",
+            "obj-c ivar Shape.sides",
+            "obj-c protocol Drawable",
+            "obj-c function ShapeDraw",
+        ]
+    );
+}

@@ -545,6 +545,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             labels: &labels,
             openings: &mut openings,
             scopes: Vec::new(),
+            selectors: (lang == Lang::ObjC).then(|| obj_c::selectors(&tu)),
         };
         // The header is a module, not part of its members' names.
         let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
@@ -1097,6 +1098,8 @@ struct Walker<'a> {
     openings: &'a mut Openings,
     /// The lines of its namespaces and records, and their paths.
     scopes: Vec<((u32, u32), Vec<String>)>,
+    /// The selectors its comments may name, if it is Objective-C.
+    selectors: Option<BTreeSet<String>>,
 }
 
 impl Walker<'_> {
@@ -1155,7 +1158,7 @@ impl Walker<'_> {
     /// and where its runs are in the source, from the comment at
     /// `range` of the file if it is there, that of `of`.
     fn doc(&self, stripped: &str, range: Option<(usize, usize)>, of: Of<'_>) -> Option<Doc> {
-        let converted = text::convert(stripped, self.lang.domain());
+        let converted = text::convert(stripped, self.lang.domain(), self.selectors.as_ref());
         if converted.docs.trim().is_empty() {
             return None;
         }

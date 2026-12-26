@@ -5,11 +5,12 @@
 use lsdocs_apidoc::index::{end_of_arguments, split_name};
 use lsdocs_apidoc::{Item, ItemKind};
 
+use crate::obj_c;
 use crate::overloads::Written;
 use crate::text::{self, Code, command};
 
 /// The commands that name the item their comment is for.
-pub(crate) const NAMING: [&str; 10] = [
+pub(crate) const NAMING: [&str; 13] = [
     "fn",
     "var",
     "def",
@@ -20,6 +21,9 @@ pub(crate) const NAMING: [&str; 10] = [
     "enum",
     "namespace",
     "concept",
+    "protocol",
+    "category",
+    "property",
 ];
 
 /// The name of a declaration as comments write it: libclang names the
@@ -72,12 +76,21 @@ impl Named {
             item.kind,
             ItemKind::Class | ItemKind::Struct | ItemKind::Union
         );
+        // `\fn +[Shape count]` is not `-[Shape count]`.
+        let sign = self.written.split_whitespace().nth(1);
+        let is_other = match sign.and_then(|s| s.chars().next()) {
+            Some('+') => item.kind == ItemKind::Method,
+            Some('-') => item.kind == ItemKind::Function,
+            _ => false,
+        };
         match self.command {
-            "fn" => item.kind.is_callable(),
+            "fn" => item.kind.is_callable() && !is_other,
             "class" | "struct" | "union" => record,
             "enum" => item.kind == ItemKind::Enum,
             "namespace" => item.kind == ItemKind::Namespace,
-            "var" => !item.kind.is_callable() && !record,
+            "protocol" => item.kind == ItemKind::Interface,
+            "category" => item.construct.as_deref() == Some("category"),
+            "var" | "property" => !item.kind.is_callable() && !record,
             _ => true,
         }
     }
@@ -91,9 +104,11 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     let name = NAMING.iter().find(|n| **n == name)?;
     let rest = line[1 + name.len()..].trim();
     let path = match *name {
-        "fn" | "var" | "def" | "typedef" => {
+        name if let Some(path) = obj_c::named(rest, name == "fn") => path,
+        "fn" | "var" | "def" | "typedef" | "property" => {
             let path = declared(rest);
-            with_arguments(rest, &path, *name == "var").unwrap_or(path)
+            let last = matches!(*name, "var" | "property");
+            with_arguments(rest, &path, last).unwrap_or(path)
         }
         _ => {
             // `\enum class Color`.

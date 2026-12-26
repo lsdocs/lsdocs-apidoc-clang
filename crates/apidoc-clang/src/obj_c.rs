@@ -2,6 +2,8 @@
 //! follows a declaration (`NS_SWIFT_NAME(...)`) is told from it by the
 //! grammar, and types are as written, whether clang knows them or not.
 
+use std::borrow::Cow;
+
 use clang::Entity;
 use lsdocs_apidoc::{Param, ParamKind, Signature, Visibility};
 
@@ -81,22 +83,11 @@ impl<'a> Iterator for Words<'a> {
     }
 }
 
-/// What a declaration declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum What {
-    Class,
-    Protocol,
-    Method,
-    ClassMethod,
-    Property,
-}
-
 /// A declaration, without what is not its own: macros, attributes, a body.
 #[derive(Debug)]
-pub(crate) struct Declared<'a> {
-    pub what: What,
+struct Declared<'a> {
     /// The name; of a method, its selector.
-    pub name: String,
+    name: String,
     params: Vec<Param>,
     words: Vec<Word<'a>>,
     /// The parts of a method's selector: where each starts, and its colon.
@@ -167,14 +158,14 @@ fn joined(words: &[Word]) -> String {
 
 /// The declaration `text` starts with. A property's name is at `name`, if
 /// that is known.
-pub(crate) fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
+fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
     let mut reader = Reader {
         words: Words { text, at: 0 },
         taken: Vec::new(),
     };
     match reader.take()?.text {
-        "-" => method(reader, What::Method),
-        "+" => method(reader, What::ClassMethod),
+        "-" => method(reader),
+        "+" => method(reader),
         "@" => match reader.take().filter(|w| !w.space)?.text {
             "interface" => {
                 let name = reader.take_name()?.text.to_owned();
@@ -185,12 +176,12 @@ pub(crate) fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
                     // Its arguments, and the protocols.
                     while reader.take_group("<").is_some() {}
                 }
-                Some(reader.declared(What::Class, name))
+                Some(reader.declared(name))
             }
             "protocol" => {
                 let name = reader.take_name()?.text.to_owned();
                 reader.take_group("<");
-                Some(reader.declared(What::Protocol, name))
+                Some(reader.declared(name))
             }
             "property" => property(reader, name),
             _ => None,
@@ -200,9 +191,8 @@ pub(crate) fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
 }
 
 impl<'a> Reader<'a> {
-    fn declared(self, what: What, name: String) -> Declared<'a> {
+    fn declared(self, name: String) -> Declared<'a> {
         Declared {
-            what,
             name,
             params: Vec::new(),
             words: self.taken,
@@ -212,7 +202,7 @@ impl<'a> Reader<'a> {
 }
 
 /// The method whose sign `reader` has taken.
-fn method(mut reader: Reader<'_>, what: What) -> Option<Declared<'_>> {
+fn method(mut reader: Reader<'_>) -> Option<Declared<'_>> {
     reader.take_group("(");
     let mut name = String::new();
     let mut params = Vec::new();
@@ -266,7 +256,7 @@ fn method(mut reader: Reader<'_>, what: What) -> Option<Declared<'_>> {
     Some(Declared {
         params,
         parts,
-        ..reader.declared(what, name)
+        ..reader.declared(name)
     })
 }
 
@@ -323,7 +313,7 @@ fn property(mut reader: Reader<'_>, name: Option<usize>) -> Option<Declared<'_>>
         end += 1;
     }
     reader.taken.extend(&words[at + 1..end]);
-    Some(reader.declared(What::Property, name))
+    Some(reader.declared(name))
 }
 
 /// Which of `words` is the name they declare, if clang does not say: the
@@ -432,4 +422,50 @@ pub(crate) fn visibilities(text: &str) -> Vec<(usize, Visibility)> {
         before = word.text;
     }
     out
+}
+
+/// Whether `text` starts as Objective-C names a method: `-[Shape draw]`.
+pub(crate) fn is_bracketed(text: &str) -> bool {
+    text.starts_with("-[") || text.starts_with("+[")
+}
+
+/// `name` with the separators paths have: `-[Shape drawIn:at:]` and
+/// `-[Shape(Area) drawIn:at:]` are `Shape.drawIn:at:`.
+pub(crate) fn read_name(name: &str) -> Cow<'_, str> {
+    let read = || {
+        let inside = name.get(2..)?.strip_suffix(']')?;
+        let (class, selector) = inside.trim().split_once(char::is_whitespace)?;
+        let class = class.split('(').next()?;
+        Some(format!("{class}.{}", selector.trim()))
+    };
+    match is_bracketed(name).then(read).flatten() {
+        Some(read) => Cow::Owned(read),
+        None => Cow::Borrowed(name),
+    }
+}
+
+/// The method or other item of Objective-C that `text`, what a comment has
+/// after `\fn` or the like, names in a way only that has.
+pub(crate) fn named(text: &str, is_function: bool) -> Option<String> {
+    if is_bracketed(text) {
+        let end = text.find(']')? + 1;
+        return Some(read_name(&text[..end]).into_owned());
+    }
+    if text.starts_with(['-', '+', '@']) {
+        return Some(read(text, None)?.name);
+    }
+    let word = text.split_whitespace().next()?;
+    let is_selector = !word.contains('(') && word.replace("::", "").contains(':');
+    (is_function && is_selector).then(|| word.to_owned())
+}
+
+/// The item a hand-written declaration declares, its name and signature.
+pub(crate) fn declared(text: &str) -> Option<(String, Signature)> {
+    let declared = read(text, None)?;
+    let signature = Signature {
+        text: Some(aligned(&joined(&declared.words))),
+        params: declared.params,
+        ..Signature::default()
+    };
+    Some((declared.name, signature))
 }

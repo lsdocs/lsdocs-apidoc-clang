@@ -1,6 +1,8 @@
 //! The items of Objective-C: classes, protocols and what is in them.
 
-use clang::{Entity, EntityKind};
+use std::collections::BTreeSet;
+
+use clang::{Entity, EntityKind, TranslationUnit};
 use lsdocs_apidoc::{Item, ItemKind, Signature, Visibility};
 
 use super::{Walker, in_header};
@@ -22,6 +24,31 @@ pub(super) fn mark_c(items: &mut [Item]) {
             mark_c(&mut item.members);
         }
     }
+}
+
+/// The selectors with parameters that `tu` declares, but for those of the
+/// system's headers.
+pub(super) fn selectors(tu: &TranslationUnit) -> BTreeSet<String> {
+    let is_scope = |e: &Entity| {
+        matches!(
+            e.get_kind(),
+            EntityKind::ObjCInterfaceDecl
+                | EntityKind::ObjCProtocolDecl
+                | EntityKind::ObjCCategoryDecl
+        ) && !e.is_in_system_header()
+    };
+    let scopes = tu.get_entity().get_children().into_iter().filter(is_scope);
+    scopes
+        .flat_map(|scope| scope.get_children())
+        .filter(|e| {
+            matches!(
+                e.get_kind(),
+                EntityKind::ObjCInstanceMethodDecl | EntityKind::ObjCClassMethodDecl
+            )
+        })
+        .filter_map(|method| method.get_name())
+        .filter(|name| name.ends_with(':'))
+        .collect()
 }
 
 /// Where `entity` is written: where it starts, and its name.

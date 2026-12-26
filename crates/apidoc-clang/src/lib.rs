@@ -127,6 +127,7 @@ mod overloads;
 mod tests;
 mod text;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use lsdocs_apidoc::index::split_name;
@@ -245,6 +246,18 @@ impl Language for Lang {
         }
     }
 
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        match self {
+            Lang::ObjC => obj_c::read_name(name),
+            _ => Cow::Borrowed(name),
+        }
+    }
+
+    /// A selector shows what it takes: `Shape.drawIn:at:`.
+    fn shows_parentheses(&self, _kind: &ItemKind, path: &[String]) -> bool {
+        *self != Lang::ObjC || path.len() < 2
+    }
+
     fn settings(&self) -> &[(&str, Kind)] {
         SETTINGS
     }
@@ -279,17 +292,31 @@ impl Language for Lang {
     }
 
     /// A hand-written declaration, as C writes it: `int add(int a, int
-    /// b)`, `struct point`, `double x`, `MAX(a, b)`.
+    /// b)`, `struct point`, `double x`, `MAX(a, b)`, or Objective-C:
+    /// `- (void)draw`, `Shape.drawIn:at:`.
     fn describe(&self, construct: &Construct, signature: &str, scope: &[String]) -> Option<Item> {
-        let name = declared_name(signature)?;
+        let signature = signature.trim();
+        let as_written = |name: String| {
+            let signature = Signature {
+                text: Some(signature.to_owned()),
+                ..Signature::default()
+            };
+            (name, signature)
+        };
+        let own = match self {
+            Lang::ObjC => obj_c::declared(signature)
+                .or_else(|| Some(as_written(obj_c::named(signature, true)?))),
+            _ => None,
+        };
+        let (name, signature) = match own {
+            Some(own) => own,
+            None => as_written(declared_name(signature)?),
+        };
         let mut path = scope.to_vec();
         path.extend(split_name(&name));
         let mut item = Item::new(construct.kind.clone(), path);
         item.construct = Some(construct.name.clone());
-        item.signature = Some(Signature {
-            text: Some(signature.trim().to_owned()),
-            ..Signature::default()
-        });
+        item.signature = Some(signature);
         Some(item)
     }
 }
