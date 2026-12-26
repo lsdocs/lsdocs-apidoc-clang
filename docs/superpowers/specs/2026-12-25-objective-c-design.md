@@ -1,6 +1,6 @@
 # Objective-C in `apidoc-clang`
 
-Design for [#9](https://github.com/lsdocs/lsdocs-apidoc-clang/issues/9). Status: proposed.
+Design for [#9](https://github.com/lsdocs/lsdocs-apidoc-clang/issues/9). Status: approved.
 
 ## Goal
 
@@ -43,7 +43,7 @@ The `obj-c` domain has what `c` has, as `cpp` does, plus:
 | `class` | `@interface` | `obj-c:class` |
 | `protocol` | `@protocol` | `obj-c:protocol` |
 | `category` | `@interface Shape (Area)` | `obj-c:category` |
-| `method` | `- (void)draw` | `obj-c:meth` |
+| `method` | `- (void)draw` | `obj-c:meth`, `obj-c:instance-meth` |
 | `class-method` | `+ (instancetype)make` | `obj-c:meth`, `obj-c:class-meth` |
 | `property` | `@property` | `obj-c:prop` |
 | `ivar` | instance variables | `obj-c:ivar` |
@@ -65,8 +65,10 @@ The `obj-c` domain has what `c` has, as `cpp` does, plus:
 - A member is `Shape.drawIn:at:`: the class, a dot, the selector with its colons.
   Directives, roles, settings and comments also take `-[Shape drawIn:at:]`,
   `+[Shape make]` and `Shape::drawIn:at:`.
-- `+count` and `-count` of one class are two items. `obj-c:meth` prefers the
-  instance method; `obj-c:class-meth` takes class methods only.
+- `+count` and `-count` of one class are two items. `obj-c:meth` takes either, the one
+  declared first if there are both; `obj-c:instance-meth` and `obj-c:class-meth`
+  take one kind only.
+- Links to methods show no `()`: `Shape.drawIn:at:`. Those to C functions do.
 - A class and a protocol of one name are two items, told apart by the role.
   Members they both have share a name: a reference leads to the class's.
 - **A category** is an item, `Shape(Area)`, that holds its methods. Their names are
@@ -134,8 +136,8 @@ headers (an SDK, or GNUstep's) are used if `args` lead to them.
 
 ## Order of work
 
-All in `lsdocs-apidoc-clang`; no change of the protocol or the shared library is
-expected.
+First, in `lsdocs-apidoc`, a language gets to say which of its names links show with
+`()`. The rest is in `lsdocs-apidoc-clang`; the protocol does not change.
 
 1. `obj-c`: settings, parsing, classes, protocols, methods, properties, instance
    variables, names, signatures, C declarations, the stand-in.
