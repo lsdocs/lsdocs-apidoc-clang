@@ -293,8 +293,9 @@ fn property(mut reader: Reader<'_>, name: Option<usize>) -> Option<Declared<'_>>
     let commas = |to: usize| (0..to).filter(|&i| depths[i] == 0 && words[i].text == ",");
     match (commas(at).next(), commas(at).next_back()) {
         (Some(first), Some(last)) => {
-            let star = (0..first).find(|&i| depths[i] == 0 && words[i].text == "*");
-            let end = star.unwrap_or(first.saturating_sub(1));
+            // `*a`, `(^b)(int)`.
+            let starts = |i: &usize| depths[*i] == 0 && matches!(words[*i].text, "*" | "(");
+            let end = (0..first).find(starts).unwrap_or(first.saturating_sub(1));
             reader.taken.extend(&words[..end]);
             reader.taken.extend(&words[last + 1..=at]);
         }
@@ -454,8 +455,80 @@ pub(crate) fn named(text: &str, is_function: bool) -> Option<String> {
         return Some(read(text, None)?.name);
     }
     let word = text.split_whitespace().next()?;
-    let is_selector = !word.contains('(') && word.replace("::", "").contains(':');
-    (is_function && is_selector).then(|| word.to_owned())
+    // `g:` may be the function `g`, with a colon after it.
+    let inner = word.trim_end_matches(':');
+    (is_function && has_colon(inner)).then(|| word.to_owned())
+}
+
+/// Whether the name `word` holds the colon of a selector.
+fn has_colon(word: &str) -> bool {
+    !word.contains('(') && word.replace("::", "").contains(':')
+}
+
+/// The name `text` is, if it is one of a method and nothing else:
+/// `-[Shape draw]`, `Shape.drawIn:`.
+pub(crate) fn method_name(text: &str) -> Option<String> {
+    let is_word = !text.contains(char::is_whitespace);
+    (is_bracketed(text) || is_word && has_colon(text)).then(|| read_name(text).into_owned())
+}
+
+/// `source` with spaces for the lines of the preprocessor and the
+/// `inactive` runs it leaves out: all else is where it was.
+pub(crate) fn active(source: &str, inactive: &[(usize, usize)]) -> String {
+    const DIRECTIVES: [&str; 14] = [
+        "if", "ifdef", "ifndef", "elif", "else", "endif", "define", "undef", "include", "import",
+        "pragma", "error", "warning", "line",
+    ];
+    let mut out = source.to_owned();
+    let mut blank = |from: usize, to: usize| {
+        if let Some(text) = source.get(from..to) {
+            let spaces: String = text
+                .bytes()
+                .map(|b| {
+                    if matches!(b, b'\n' | b'\r') {
+                        char::from(b)
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            out.replace_range(from..to, &spaces);
+        }
+    };
+    for &(from, to) in inactive {
+        blank(from, to);
+    }
+    let mut at = 0;
+    let mut goes_on = false;
+    for line in source.split_inclusive('\n') {
+        let text = line.trim();
+        let is_directive = goes_on
+            || text.strip_prefix('#').is_some_and(|rest| {
+                let word = rest.trim_start();
+                let end = word.find(|c: char| !c.is_alphabetic());
+                DIRECTIVES.contains(&&word[..end.unwrap_or(word.len())])
+            });
+        // A comment may start or end on it.
+        if is_directive && !text.contains("/*") && !text.contains("*/") {
+            blank(at, at + line.len());
+        }
+        goes_on = is_directive && text.ends_with('\\');
+        at += line.len();
+    }
+    out
+}
+
+/// The names in `text` that look like macros, and whether each is given
+/// arguments.
+pub(crate) fn macros(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut words = Words { text, at: 0 }.peekable();
+    while let Some(word) = words.next() {
+        if word.is_name() && is_macro(word.text) {
+            out.push((word.text, words.peek().is_some_and(|w| w.text == "(")));
+        }
+    }
+    out
 }
 
 /// The item a hand-written declaration declares, its name and signature.
@@ -485,14 +558,19 @@ pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
     while let Some(next) = reader.peek(0) {
         let before = reader.taken.last().map_or(0, Word::end);
         match next.text {
-            // Its value may be one.
+            // Its value may be one, the size of a field, the type of an enum.
             "=" => break,
+            ":" => {
+                reader.take();
+                reader.take();
+            }
             "(" | "[" | "{" | "<" => {
                 reader.take_group(next.text);
             }
             text => {
                 reader.take();
-                if is_macro(text) || text == "__attribute__" {
+                let is_upper = text.len() > 1 && !text.contains(char::is_lowercase);
+                if is_macro(text) || is_upper && next.is_name() || text == "__attribute__" {
                     reader.take_group("(");
                     let end = reader.taken.last().map_or(0, Word::end);
                     out.insert(0, (before, end));

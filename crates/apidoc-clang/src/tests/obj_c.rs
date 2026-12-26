@@ -88,7 +88,10 @@ fn a_c_header_with_a_class_says_so() {
         "obj-c-in-c",
         &[
             ("a.h", class),
-            ("b.h", "@protocol P\n@end\n"),
+            (
+                "b.h",
+                "__attribute__((visibility(\"default\"))) @protocol P\n@end\n",
+            ),
             ("c.h", guarded),
         ],
     );
@@ -500,7 +503,7 @@ fn long_methods() {
     let one = Lang::ObjC.signature(&class.members[1]);
     assert_eq!(one.lines().count(), 1, "{one}");
     let linked = linked_in(&class.members[0]);
-    let string = "NSString -> NSString (type)";
+    let string = "NSString -> NSString (class)";
     assert_eq!(linked, [string, string]);
 }
 
@@ -522,8 +525,8 @@ void f(A *a, id<P> p);
 ";
     let (_dir, found) = read("obj-c-types", &[("a.h", header)]);
     let linked = |path: &str| linked_in(find(&found.items, path));
-    let (a, p, key) = ("A -> A (type)", "P -> P (protocol)", "Key -> Key (type)");
-    assert_eq!(linked("A"), ["NSObject -> NSObject (type)", p]);
+    let (a, p, key) = ("A -> A (class)", "P -> P (protocol)", "Key -> Key (type)");
+    assert_eq!(linked("A"), ["NSObject -> NSObject (class)", p]);
     let copying = "NSCopying -> NSCopying (protocol)";
     assert_eq!(linked("B"), [a, a, p, copying]);
     assert_eq!(linked("B::make"), [a, key, p]);
@@ -741,8 +744,6 @@ fn comments_that_name_obj_c_items() {
     assert_eq!(
         docs,
         [
-            ("A", Some("A protocol.")),
-            ("count", None),
             ("A", Some("A class.")),
             ("kept", Some("Kept.")),
             ("size", Some("A size.")),
@@ -751,6 +752,8 @@ fn comments_that_name_obj_c_items() {
             ("go:", Some("Goes.")),
             ("count", None),
             ("count", Some("Counts all.")),
+            ("A", Some("A protocol.")),
+            ("count", None),
         ]
     );
 }
@@ -914,7 +917,7 @@ async fn without_apples_headers() {
     assert_eq!(members(&found.items[1]), ["class B"]);
     assert_eq!(
         linked_in(find(&found.items, "MyViewColor")),
-        ["MyView -> MyView (type)"]
+        ["MyView -> MyView (class)"]
     );
     // It is nowhere, and nothing waits for it.
     assert!(!dir.0.join("lsdocs-stand-in.h").exists());
@@ -1068,4 +1071,256 @@ async fn pages_of_one_name() {
             assert_eq!(of.count(), 1, "{split} {item}: {targets:#?}");
         }
     }
+}
+
+/// The names and signatures of all in the first header of `found`.
+fn shown(found: &Extracted) -> Vec<String> {
+    let items = found.items[0].members.iter().flat_map(Item::walk);
+    items
+        .map(|i| format!("{}: {}", i.name(), Lang::ObjC.signature(i)))
+        .collect()
+}
+
+/// A colon after a name is punctuation, but in a selector.
+#[test]
+fn colons_after_named_functions() {
+    let dir = Headers::new(
+        "fn-colon",
+        &[(
+            "a.h",
+            "int g(int a);\n/** \\fn g:\n * Does it. */\nstruct s { int n; };\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": ["a.h"]}));
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(find(&found.items, "g").docs.as_deref(), Some("Does it."));
+
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface A : NSObject
+- (void)go;
+- (void)go:(int)a;
+@end
+/** \\fn A::go:
+ * With one. */
+/** \\fn A::go
+ * Without. */
+";
+    let (_dir, found) = read("obj-c-fn-colon", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let docs = |name: &str| find(&found.items, name).docs.clone().unwrap();
+    assert_eq!(docs("A::go:"), "With one.");
+    assert_eq!(docs("A::go"), "Without.");
+}
+
+/// Some of Apple's headers may be there and others not.
+#[test]
+fn with_some_headers_given() {
+    let header = "\
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <MyKit/MyKitDefines.h>
+#if NS_BLOCKS_AVAILABLE
+int blocks(void);
+#else
+int none(void);
+#endif
+UIKIT_EXTERN NSString *const ViewKey;
+UIKIT_EXTERN UIColor *ViewColor(CGFloat a);
+MYKIT_EXTERN int ViewCount;
+NS_CLASS_DEPRECATED_IOS(2_0, 9_0) @interface Old : UIView
+@end
+typedef NS_ENUM(NSInteger, Fit) {
+  FitAll NS_ENUM_AVAILABLE_IOS(8_0),
+  FitNone
+};
+";
+    let (_dir, found) = read("obj-c-some", &[("a.h", header)]);
+    let warnings = messages(&found);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("not found: <MyKit/MyKitDefines.h>, <UIKit/UIKit.h>: "),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        shown(&found),
+        [
+            "none: int none(void)",
+            "ViewKey: UIKIT_EXTERN NSString *const ViewKey",
+            "ViewColor: UIKIT_EXTERN UIColor *ViewColor(CGFloat a)",
+            "ViewCount: MYKIT_EXTERN int ViewCount",
+            "Old: @interface Old : UIView",
+            "Fit: typedef NS_ENUM(NSInteger, Fit)",
+            "FitAll: FitAll",
+            "FitNone: FitNone",
+        ]
+    );
+}
+
+#[test]
+fn enums_without_a_name() {
+    let dir = Headers::new(
+        "obj-c-no-name",
+        &[(
+            "a.h",
+            "#import <UIKit/UIKit.h>\n/// Sizes.\nNS_ENUM(NSInteger) {\n  /// Small.\n  SizeS,\n  SizeL\n};\n",
+        )],
+    );
+    let found = dir.extract(json!({"paths": [{"path": "a.h", "language": "obj-c"}]}));
+    assert_eq!(
+        members(&found.items[0]),
+        ["enumerator SizeS", "enumerator SizeL"]
+    );
+}
+
+/// A reference leads to the class, as code does.
+#[tokio::test]
+async fn a_class_comes_before_its_protocol() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface First : NSObject
+@end
+@protocol Shape
+/// Of the protocol.
+- (void)draw;
+@end
+@interface Shape : NSObject <Shape>
+/// Of the class.
+- (void)draw;
+@end
+@interface Square : Shape
+@end
+";
+    let (dir, found) = read("obj-c-class-first", &[("a.h", header)]);
+    assert_eq!(
+        members(&found.items[0]),
+        [
+            "class First",
+            "class Shape",
+            "protocol Shape",
+            "class Square"
+        ]
+    );
+    assert_eq!(
+        linked_in(&found.items[0].members[3]),
+        ["Shape -> Shape (class)"]
+    );
+    let text = format!("{ALL}{{obj-c:type}}`Shape` {{obj-c:class}}`Shape`\n");
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let found = last_links(&out).0;
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0], found[1]);
+}
+
+/// The sign tells which of two methods a comment means.
+#[tokio::test]
+async fn signs_in_obj_c_comments() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/// See -[A k], +[A k], \\ref -[A k], \\ref +[A k] and \\link -[A k] it\\endlink.
+@interface A : NSObject
++ (int)k;
+- (int)k;
+@end
+";
+    let (dir, _) = read("obj-c-signs", &[("a.h", header)]);
+    let text = format!("{ALL}{{obj-c:instance-meth}}`A.k` {{obj-c:class-meth}}`A.k`\n");
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let (last, problems) = last_links(&out);
+    assert_eq!(problems, [""; 0]);
+    let url = |link: &str| link.split_once(" -> ").unwrap().1.to_owned();
+    let (instance, class) = (url(&last[0]), url(&last[1]));
+    assert_ne!(instance, class);
+    let all = links(&out.documents[0].0.children);
+    let of_docs: Vec<&String> = all
+        .iter()
+        .filter(|l| l.contains(" k]") || l.starts_with("it"))
+        .collect();
+    assert_eq!(
+        of_docs,
+        [
+            &format!("-[A k] -> {instance}"),
+            &format!("+[A k] -> {class}"),
+            &format!("-[A k] -> {instance}"),
+            &format!("+[A k] -> {class}"),
+            &format!("it -> {instance}"),
+        ]
+    );
+}
+
+#[test]
+fn conditions_in_declarations() {
+    let header = "\
+#import <Foundation/Foundation.h>
+#define NEW 1
+@interface A :
+#if NEW
+  NSObject
+#else
+  NSString
+#endif
+#if !NEW
+- (void)gone;
+#endif
+@property (nonatomic,
+#if !NEW
+  assign
+#else
+  copy
+#endif
+  ) NSString *name;
+- (void)f:(int)a
+#if NEW
+  b:(int)b
+#endif
+  c:(int)c;
+@end
+";
+    let (_dir, found) = read("obj-c-conditions", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(
+        shown(&found),
+        [
+            "NEW: #define NEW 1",
+            "A: @interface A : NSObject",
+            "name: @property (nonatomic, copy ) NSString *name",
+            "f:b:c:: - (void)f:(int)a b:(int)b c:(int)c",
+        ]
+    );
+}
+
+#[test]
+fn what_is_no_macro() {
+    let header = "\
+#import <Foundation/Foundation.h>
+#define MY_BITS 3
+#define MY_INT int
+struct S { unsigned a : MY_BITS; unsigned b : 2 NS_SWIFT_NAME(c); };
+enum F : MY_INT { FA };
+int f(void) DEPRECATED;
+@interface A : NSObject
+@property (copy) int (^b1)(int), (^b2)(void);
+@end
+";
+    let system = format!("{FOUNDATION}#define DEPRECATED __attribute__((deprecated))\n");
+    let dir = Headers::new(
+        "obj-c-no-macro",
+        &[("a.h", header), ("sdk/Foundation/Foundation.h", &system)],
+    );
+    let found = dir.extract(settings(&dir));
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(
+        shown(&found)[2..],
+        [
+            "S: struct S",
+            "a: unsigned a : MY_BITS",
+            "b: unsigned b : 2",
+            "F: enum F : MY_INT",
+            "FA: FA",
+            "f: int f(void)",
+            "A: @interface A : NSObject",
+            "b1: @property (copy) int (^b1)(int)",
+            "b2: @property (copy) int (^b2)(void)",
+        ]
+    );
 }

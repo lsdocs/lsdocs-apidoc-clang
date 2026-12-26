@@ -457,6 +457,7 @@ fn named(entity: &Entity) -> Option<Named> {
     target.push(last);
     // Which reads all of the declaration: not for each mention of a class.
     let role = match entity.get_kind() {
+        EntityKind::ObjCInterfaceDecl => "class",
         EntityKind::ObjCProtocolDecl => "protocol",
         _ if may_be_concept(entity) && declares_concept(entity) => "concept",
         _ => "type",

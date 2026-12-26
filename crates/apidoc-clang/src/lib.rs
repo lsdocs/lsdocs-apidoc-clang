@@ -322,7 +322,7 @@ impl Language for Lang {
         };
         let own = match self {
             Lang::ObjC => obj_c::declared(signature)
-                .or_else(|| Some(as_written(obj_c::named(signature, true)?))),
+                .or_else(|| Some(as_written(obj_c::method_name(signature)?))),
             _ => None,
         };
         let (name, signature) = match own {

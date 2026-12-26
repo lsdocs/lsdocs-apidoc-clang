@@ -61,10 +61,13 @@ the same one, in roles, directives, settings and comments:
   `\property` name what a comment documents, like `\class` and `\fn`.
 - Functions, enums and other C in such a header are items of `obj-c`, and roles of
   `c` find them too.
-- Signatures show no macros and attributes after the name (`NS_SWIFT_NAME(...)`,
-  `API_AVAILABLE(...)`). The accessors of a property are shown only if they are
+- Signatures show no attributes after the name, nor macros named in capitals
+  (`NS_SWIFT_NAME(...)`, `API_AVAILABLE(...)`). The accessors of a property are shown only if they are
   written out.
 - Instance variables that are not `@public` are protected, or private.
+- A reference to a class and a protocol of one name leads to the class;
+  `obj-c:protocol` leads to the protocol.
+- Methods that a macro of the project's own declares are not documented.
 
 Apple's headers need not be there. Without them the plugin puts in a small stand-in
 for the common macros and types (`NS_ENUM`, `NSString`), and warns once of the

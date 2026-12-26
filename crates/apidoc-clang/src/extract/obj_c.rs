@@ -1,9 +1,11 @@
 //! The items of Objective-C: classes, protocols and what is in them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use clang::{Entity, EntityKind, TranslationUnit};
-use lsdocs_apidoc::{Item, ItemKind, Signature, Visibility};
+use lsdocs_apidoc::{DocNode, Item, ItemKind, Signature, Visibility};
+
+use lsdocs_apidoc::index::split_name;
 
 use super::{Walker, in_header};
 use crate::obj_c;
@@ -23,6 +25,70 @@ pub(super) fn mark_c(items: &mut [Item]) {
             item.extra.insert(IN_C.to_owned(), "yes".to_owned());
             mark_c(&mut item.members);
         }
+    }
+}
+
+/// Puts each class before the protocol of its name: a reference leads to
+/// the first of them.
+pub(super) fn classes_first(items: &mut Vec<Item>) {
+    let is = |item: &Item, construct: &str| item.construct.as_deref() == Some(construct);
+    for at in 0..items.len() {
+        if !is(&items[at], "protocol") {
+            continue;
+        }
+        let class = (at + 1..items.len())
+            .find(|&i| is(&items[i], "class") && items[i].path == items[at].path);
+        if let Some(class) = class {
+            let class = items.remove(class);
+            items.insert(at, class);
+        }
+    }
+}
+
+/// Makes the references in comments that say which of a class's and an
+/// instance's method they mean (`+[Shape count]`) lead to that.
+pub(super) fn refer_by_sign(items: &mut [Item]) {
+    let methods: HashSet<(ItemKind, Vec<String>)> = items
+        .iter()
+        .flat_map(Item::walk)
+        .filter(|i| matches!(i.construct.as_deref(), Some("method" | "class-method")))
+        .map(|i| (i.kind.clone(), i.path.clone()))
+        .collect();
+    if !methods.is_empty() {
+        refer(items, &methods);
+    }
+}
+
+fn refer(items: &mut [Item], methods: &HashSet<(ItemKind, Vec<String>)>) {
+    for item in items {
+        for recorded in &mut item.docs_nodes {
+            let (domain, target, title) = match &recorded.node {
+                DocNode::Role {
+                    domain,
+                    target,
+                    title,
+                    ..
+                } => (domain, target, title.clone()),
+                DocNode::Mention { domain, target, .. } => (domain, target, None),
+                _ => continue,
+            };
+            if !obj_c::is_bracketed(target) {
+                continue;
+            }
+            let (kind, role) = match target.starts_with('+') {
+                true => (ItemKind::Function, "class-meth"),
+                false => (ItemKind::Method, "instance-meth"),
+            };
+            if methods.contains(&(kind, split_name(&obj_c::read_name(target)))) {
+                recorded.node = DocNode::Role {
+                    domain: domain.clone(),
+                    role: role.to_owned(),
+                    target: target.clone(),
+                    title,
+                };
+            }
+        }
+        refer(&mut item.members, methods);
     }
 }
 
@@ -73,10 +139,10 @@ impl Walker<'_> {
         };
         // An attribute may be before it.
         let start = place(entity).and_then(|(start, _)| {
-            let text = self.source.get(start..)?;
+            let text = self.active.get(start..)?;
             Some(start + text.find('@')?)
         });
-        let signature = start.and_then(|at| obj_c::signature(entity, self.source, at));
+        let signature = start.and_then(|at| obj_c::signature(entity, &self.active, at));
         let mut item = self.item(entity, kind, full.clone(), signature);
         item.construct = Some(construct.to_owned());
         let children = entity.get_children();
@@ -90,7 +156,7 @@ impl Walker<'_> {
         item.bases = bases.filter_map(Entity::get_name).collect();
         self.scoped(entity, &full);
         let visibilities = start
-            .and_then(|at| Some((at, self.source.get(at..)?)))
+            .and_then(|at| Some((at, self.active.get(at..)?)))
             .map(|(at, text)| (at, obj_c::visibilities(text)))
             .unwrap_or_default();
         item.members = self.obj_c_members(&children, &full, &visibilities);
@@ -153,7 +219,7 @@ impl Walker<'_> {
             }
             let mut full = path.to_vec();
             full.push(name);
-            let signature = obj_c::signature(child, self.source, start);
+            let signature = obj_c::signature(child, &self.active, start);
             let mut item = self.item(child, kind, full, signature);
             item.construct = Some(construct.to_owned());
             out.push(item);

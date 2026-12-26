@@ -7,6 +7,7 @@
 
 mod obj_c;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -512,10 +513,11 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             && let Ok(tu) = &parsed
         {
             lacking = stand_in::missing(tu);
-            if !lacking.is_empty() && stand_in::is_needed(tu) {
+            if !lacking.is_empty() {
+                let text = stand_in::text(tu, &source);
                 let path = stand_in::path(root);
                 arguments.extend(["-include".to_owned(), path.display().to_string()]);
-                unsaved.push(Unsaved::new(path, stand_in::TEXT));
+                unsaved.push(Unsaved::new(path, text));
                 parsed = parse(&unsaved, &arguments);
             }
         }
@@ -567,6 +569,10 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             openings: &mut openings,
             scopes: Vec::new(),
             selectors: (lang == Lang::ObjC).then(|| obj_c::selectors(&tu)),
+            active: match lang {
+                Lang::ObjC => Cow::Owned(crate::obj_c::active(&source, &inactive)),
+                _ => Cow::Borrowed(&source),
+            },
         };
         // The header is a module, not part of its members' names.
         let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
@@ -585,6 +591,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         item.members = walker.members(&tu.get_entity(), &[], false);
         if lang == Lang::ObjC {
             obj_c::mark_c(&mut item.members);
+            obj_c::classes_first(&mut item.members);
             if !is_whole {
                 stand_in::forget_types(&mut item.members);
             }
@@ -648,6 +655,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     }
     list_specializations(&mut found.items, "cpp", settings.internal);
     refer_to_labels(&mut found.items, &labels.into_inner());
+    obj_c::refer_by_sign(&mut found.items);
     Ok(found)
 }
 
@@ -664,8 +672,7 @@ impl ParseError {
         let line = self
             .line
             .and_then(|l| source.lines().nth((l as usize).checked_sub(1)?));
-        line.map(str::trim_start)
-            .is_some_and(|l| l.starts_with("@interface") || l.starts_with("@protocol"))
+        line.is_some_and(|l| l.contains("@interface") || l.contains("@protocol"))
     }
 }
 
@@ -903,6 +910,17 @@ impl NamedDoc {
     /// one with its parameters, in its own file.
     fn find<'p>(&self, headers: &[Item], places: &'p Spots) -> Result<&'p Spot, String> {
         let written = &self.named.path;
+        // `\fn Shape::drawIn:`: its colon may be of the selector.
+        let word = self.named.written.split_whitespace().nth(1);
+        if self.lang == Lang::ObjC && word.is_some_and(|w| w.ends_with(':')) {
+            let mut selector = written.clone();
+            if let Some(last) = selector.last_mut().filter(|l| !l.ends_with(':')) {
+                last.push(':');
+                if let Ok(place) = self.find_at(&selector, headers, places) {
+                    return Ok(place);
+                }
+            }
+        }
         let found = self.find_at(written, headers, places);
         let bare: Vec<String> = written.iter().map(|p| bare(p).to_owned()).collect();
         if found.is_ok() || bare == *written {
@@ -1118,6 +1136,9 @@ struct Walker<'a> {
     lang: Lang,
     shown: &'a str,
     source: &'a str,
+    /// The source without what the preprocessor takes from it, if it is
+    /// Objective-C, all else in its place.
+    active: Cow<'a, str>,
     /// Whether to show internal text.
     internal: bool,
     /// Entities documented already (by USR), in any header:

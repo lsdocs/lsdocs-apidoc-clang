@@ -8,13 +8,14 @@
 #define NS_HEADER_AUDIT_BEGIN(...)
 #define NS_HEADER_AUDIT_END(...)
 
-#define NS_ENUM(_type, _name) enum _name : _type _name; enum _name : _type
-#define NS_CLOSED_ENUM(_type, _name) NS_ENUM(_type, _name)
-#define NS_OPTIONS(_type, _name) NS_ENUM(_type, _name)
+// Without a name, only the second is an enum.
+#define NS_ENUM(_type, ...) enum __VA_ARGS__ : _type __VA_ARGS__; enum __VA_ARGS__ : _type
+#define NS_CLOSED_ENUM(_type, ...) NS_ENUM(_type, __VA_ARGS__)
+#define NS_OPTIONS(_type, ...) NS_ENUM(_type, __VA_ARGS__)
 #define NS_ERROR_ENUM(_domain, _name) NS_ENUM(NSInteger, _name)
-#define CF_ENUM(_type, _name) NS_ENUM(_type, _name)
-#define CF_CLOSED_ENUM(_type, _name) NS_ENUM(_type, _name)
-#define CF_OPTIONS(_type, _name) NS_ENUM(_type, _name)
+#define CF_ENUM(_type, ...) NS_ENUM(_type, __VA_ARGS__)
+#define CF_CLOSED_ENUM(_type, ...) NS_ENUM(_type, __VA_ARGS__)
+#define CF_OPTIONS(_type, ...) NS_ENUM(_type, __VA_ARGS__)
 #define NS_TYPED_ENUM
 #define NS_TYPED_EXTENSIBLE_ENUM
 #define NS_STRING_ENUM
