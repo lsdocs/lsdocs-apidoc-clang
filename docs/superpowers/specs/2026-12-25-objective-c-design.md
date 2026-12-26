@@ -18,49 +18,55 @@ Two more values wherever a language is named (`extensions`, `language` in `paths
 
 | Value | Parsed as | Domains |
 |---|---|---|
-| `objc` | `-x objective-c` | `objc` |
-| `objcpp` | `-x objective-c++ -std=c++20` | `cpp` and `objc` |
+| `obj-c` | `-x objective-c` | `obj-c` |
+| `obj-cpp` | `-x objective-c++ -std=c++20` | `cpp` and `obj-c` |
 
-- `.h` stays C unless mapped: `extensions = { h = "objc" }`. A C header with a line
+- `.h` stays C unless mapped: `extensions = { h = "obj-c" }`. A C header with a line
   that starts with `@interface` or `@protocol` gives one warning naming the setting.
-- `objc_args` holds arguments for both, after `args`. An `objcpp` header gets
+- `obj_c_args` holds arguments for both, after `args`. An `obj-cpp` header gets
   `cpp_args` too, before them.
 - Both get `-fblocks -fobjc-arc -fobjc-runtime=macosx`, so blocks and `weak`
-  properties parse on every platform. `objc_args` can override them.
+  properties parse on every platform. `obj_c_args` can override them.
+
+The domain is named with a hyphen so that spell checkers accept it. `obj-cpp` is
+another name of the domain `obj-c`, as `js` is of `ts`: `obj-cpp:class` is
+`obj-c:class`. There is no `objc` domain. Signature code blocks are of the language
+`objective-c`, the name `transform-highlight` knows (it knows neither `objc` nor
+`obj-c`).
 
 ## What is documented
 
-The `objc` domain has what `c` has, as `cpp` does, plus:
+The `obj-c` domain has what `c` has, as `cpp` does, plus:
 
-| Directive (`objc:`, `objc:auto-`) | For | Role |
+| Directive (`obj-c:`, `obj-c:auto-`) | For | Role |
 |---|---|---|
-| `class` | `@interface` | `objc:class` |
-| `protocol` | `@protocol` | `objc:protocol` |
-| `category` | `@interface Shape (Area)` | `objc:category` |
-| `method` | `- (void)draw` | `objc:meth` |
-| `class-method` | `+ (instancetype)make` | `objc:meth`, `objc:class-meth` |
-| `property` | `@property` | `objc:prop` |
-| `ivar` | instance variables | `objc:ivar` |
+| `class` | `@interface` | `obj-c:class` |
+| `protocol` | `@protocol` | `obj-c:protocol` |
+| `category` | `@interface Shape (Area)` | `obj-c:category` |
+| `method` | `- (void)draw` | `obj-c:meth` |
+| `class-method` | `+ (instancetype)make` | `obj-c:meth`, `obj-c:class-meth` |
+| `property` | `@property` | `obj-c:prop` |
+| `ivar` | instance variables | `obj-c:ivar` |
 
-`objc:type` also takes classes and protocols; `objc:obj` takes anything.
+`obj-c:type` also takes classes and protocols; `obj-c:obj` takes anything.
 
-- **C in an `objc` header** (functions, enums, structs, constants, macros) is
-  documented as `objc`'s, on the same page as the classes, and is `c`'s too: `c`
+- **C in an `obj-c` header** (functions, enums, structs, constants, macros) is
+  documented as `obj-c`'s, on the same page as the classes, and is `c`'s too: `c`
   roles and other projects find it. That is what `extern "C"` items of a C++
   header do.
-- **C++ in an `objcpp` header** stays in `cpp`. The header is then an item of both
-  domains, each with its part. Of what is neither a class of Objective-C nor
-  its member, all is `cpp`'s.
-- References of `objc` fall back to `c`, then `cpp`; those of `cpp` to `c`, then
-  `objc`. So a C++ function that takes a `Shape *` links to the class.
+- **C++ in an `obj-cpp` header** stays in `cpp`. The header is then an item of both
+  domains, each with its part: Objective-C classes, protocols and categories in
+  `obj-c`, everything else in `cpp`.
+- References of `obj-c` fall back to `c`, then `cpp`; those of `cpp` to `c`, then
+  `obj-c`. So a C++ function that takes a `Shape *` links to the class.
 
 ## Names
 
 - A member is `Shape.drawIn:at:`: the class, a dot, the selector with its colons.
   Directives, roles, settings and comments also take `-[Shape drawIn:at:]`,
   `+[Shape make]` and `Shape::drawIn:at:`.
-- `+count` and `-count` of one class are two items. `objc:meth` prefers the
-  instance method; `objc:class-meth` takes class methods only.
+- `+count` and `-count` of one class are two items. `obj-c:meth` prefers the
+  instance method; `obj-c:class-meth` takes class methods only.
 - A class and a protocol of one name are two items, told apart by the role.
   Members they both have share a name: a reference leads to the class's.
 - **A category** is an item, `Shape(Area)`, that holds its methods. Their names are
@@ -113,7 +119,7 @@ headers (an SDK, or GNUstep's) are used if `args` lead to them.
 
 ## Approaches considered
 
-- **Where C declarations of an Objective-C header go.** Chosen: `objc`, and `c` too.
+- **Where C declarations of an Objective-C header go.** Chosen: `obj-c`, and `c` too.
   Only in `c`: no doubled vocabulary, but an `NS_ENUM` would be on another page than
   the class that uses it, and every header would need two directives.
 - **Categories.** Chosen: items of their own, listed by the class. Merged into the
@@ -131,11 +137,11 @@ headers (an SDK, or GNUstep's) are used if `args` lead to them.
 All in `lsdocs-apidoc-clang`; no change of the protocol or the shared library is
 expected.
 
-1. `objc`: settings, parsing, classes, protocols, methods, properties, instance
+1. `obj-c`: settings, parsing, classes, protocols, methods, properties, instance
    variables, names, signatures, C declarations, the stand-in.
 2. Categories and extensions, inherited comments, HeaderDoc, deprecation, links in
    signatures.
-3. `objcpp`.
+3. `obj-cpp`.
 
 Then lsdocs and the guide. Tests use a sample of headers written for them, on the
 three platforms and with the oldest and newest libclang the CI has. libclang 10 was
