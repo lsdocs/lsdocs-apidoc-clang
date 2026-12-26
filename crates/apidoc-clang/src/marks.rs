@@ -103,8 +103,10 @@ pub(crate) fn naming(line: &str) -> Option<(&'static str, Vec<String>)> {
     let name = command(line)?;
     let name = NAMING.iter().find(|n| **n == name)?;
     let rest = line[1 + name.len()..].trim();
+    if let Some(path) = obj_c::named(rest, *name == "fn") {
+        return Some((name, split_name(&path)));
+    }
     let path = match *name {
-        name if let Some(path) = obj_c::named(rest, name == "fn") => path,
         "fn" | "var" | "def" | "typedef" | "property" => {
             let path = declared(rest);
             let last = matches!(*name, "var" | "property");
