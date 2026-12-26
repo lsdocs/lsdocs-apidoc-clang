@@ -296,6 +296,7 @@ template <class T> struct S {
   auto g(T t) const -> decltype(t);
   void h() const requires Shape<T>;
   S(int n) requires Shape<T> : x(n) {}
+  ~S() requires Shape<T>;
   static auto i() -> decltype(Id{});
   auto operator()(T t) -> decltype(t);
   int x;
@@ -327,6 +328,7 @@ auto o() -> Id;
         ("S::g", "auto g(T t) const -> decltype(t)"),
         ("S::h", "void h() const requires Shape<T>"),
         ("S::S<T>", "S(int n) requires Shape<T>"),
+        ("S::~S<T>", "~S() requires Shape<T>"),
         ("S::i", "static auto i() -> decltype(Id{})"),
         ("S::operator()", "auto operator()(T t) -> decltype(t)"),
         ("j", "int j()"),
@@ -339,4 +341,61 @@ auto o() -> Id;
     }
     // What is added has its links.
     assert_eq!(linked(&found.items, "S::i"), ["Id -> Id (type)"]);
+}
+
+/// A macro may hold the body of a function, or the `;` after it.
+#[test]
+fn signatures_that_end_in_a_macro() {
+    let header = "\
+#define RETURNS(...) noexcept -> decltype(__VA_ARGS__) { return __VA_ARGS__; }
+#define BODY { return 1; }
+#define END ;
+template <class T> auto a(T &t) RETURNS(t.a())
+template <class T> auto b(T &t) RETURNS(t.b())
+#define OTHER
+auto c(int n) -> decltype(n) BODY
+int d();
+auto e(int n) -> decltype(n) END
+namespace n {
+auto f(int n) -> decltype(n) BODY
+}
+struct S {
+  template <class T> auto g(T t) const RETURNS(t + 1)
+  int x;
+  auto h(int n) -> decltype(n) BODY
+};
+";
+    let dir = Headers::new("macro-bodies", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (path, expected) in [
+        ("a", "auto a(T &t) RETURNS(t.a())"),
+        ("b", "auto b(T &t) RETURNS(t.b())"),
+        ("c", "auto c(int n) -> decltype(n) BODY"),
+        ("e", "auto e(int n) -> decltype(n) END"),
+        ("n::f", "auto f(int n) -> decltype(n) BODY"),
+        ("S::g", "auto g(T t) const RETURNS(t + 1)"),
+        ("S::h", "auto h(int n) -> decltype(n) BODY"),
+    ] {
+        let signature = Lang::Cpp.signature(find(&found.items, path));
+        assert_eq!(signature.replace("template <class T>\n", ""), expected);
+    }
+}
+
+#[test]
+fn literals_in_signatures() {
+    let header = "\
+auto a(int n, const char *s = \");{\\\"(\") -> decltype(n);
+auto b(int n, char c = ')', int m = int{1}) -> decltype(n);
+auto c(char c = '(', int m = 1'0) -> decltype(c);
+auto d(int n, const char *s = R\"x()\";{)x\", char c = u8'(') -> decltype(n);
+int e();
+";
+    let dir = Headers::new("literals", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (name, line) in ["a", "b", "c", "d", "e"].iter().zip(header.lines()) {
+        let signature = Lang::Cpp.signature(find(&found.items, name));
+        assert_eq!(signature, line.trim_end_matches(';'));
+    }
 }
