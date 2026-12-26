@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use clang::Entity;
-use lsdocs_apidoc::{Param, ParamKind, Signature, Visibility};
+use lsdocs_apidoc::{ItemKind, Param, ParamKind, Signature, Visibility};
 
 use crate::text::{self, MAX_LINE, Piece};
 
@@ -588,6 +588,19 @@ pub(crate) fn read_name(name: &str) -> Cow<'_, str> {
         Some(read) => Cow::Owned(read),
         None => Cow::Borrowed(name),
     }
+}
+
+/// The kinds of what `name` may name, by its sign: `+[Shape make]` is a
+/// method of the class, or a property, whose accessors are methods.
+pub(crate) fn kinds_in_name(name: &str) -> Vec<ItemKind> {
+    if !is_bracketed(name) {
+        return Vec::new();
+    }
+    let method = match name.starts_with('+') {
+        true => ItemKind::Function,
+        false => ItemKind::Method,
+    };
+    vec![method, ItemKind::Property]
 }
 
 /// The method or other item of Objective-C that `text`, what a comment has

@@ -276,6 +276,14 @@ impl Language for Lang {
         }
     }
 
+    /// `+[Shape make]` is a class method, `-[Shape draw]` one of an instance.
+    fn kinds_in_name(&self, name: &str) -> Vec<ItemKind> {
+        match self {
+            Lang::ObjC => obj_c::kinds_in_name(name),
+            _ => Vec::new(),
+        }
+    }
+
     /// A selector shows what it takes: `Shape.drawIn:at:`.
     fn shows_parentheses(&self, _kind: &ItemKind, path: &[String]) -> bool {
         *self != Lang::ObjC || path.len() < 2

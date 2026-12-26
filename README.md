@@ -48,7 +48,7 @@ another name for it.
 | `obj-c:ivar` | `obj-c:auto-ivar` | `obj-c:ivar` |
 
 A method is named by its class and its selector, colons included. These all name
-the same one, in roles, directives, settings and comments:
+the same one, in roles, directives, settings and comments (`\copydoc` takes the first two):
 
 ```markdown
 {obj-c:meth}`Shape.drawIn:at:`
@@ -56,8 +56,11 @@ the same one, in roles, directives, settings and comments:
 {obj-c:meth}`-[Shape drawIn:at:]`
 ```
 
-- If a class has both `+count` and `-count`, `obj-c:meth` leads to the one declared
-  first; the other two roles take one kind only.
+- If a class has both `+count` and `-count`, `+[Shape count]` and `-[Shape count]` say
+  which is meant. For `Shape.count`, `obj-c:meth` leads to the one declared first; the
+  other two roles take one kind only.
+- `-[Shape name]` is also the property `name` if there is no such method. In a pattern of
+  the settings it is both.
 - In comments, `-[Shape drawIn:at:]` is a link without a command. `\protocol`,
   `\category` and `\property` name what a comment documents, like `\class` and `\fn`.
 - Functions, enums and other C in such a header are items of `obj-c`, and roles of
