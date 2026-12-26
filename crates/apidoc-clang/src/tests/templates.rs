@@ -460,3 +460,68 @@ async fn arguments_with_operators() {
     assert_eq!(links(&out.documents[0].0.children).len(), 2);
     assert!(out.documents[0].1.is_empty(), "{:?}", out.documents[0].1);
 }
+
+/// libclang gives the arguments with them.
+#[tokio::test]
+async fn names_of_constructors() {
+    let header = "\
+/** Any. */
+template <class T> struct S {
+  /** Makes one. */
+  S(int a);
+  /** From another. */
+  template <class U> S(U other, int a);
+  /** Ends. */
+  ~S();
+  /** To a list. */
+  operator S<int>() const;
+};
+/** Of pointers. */
+template <class T> struct S<T *> {
+  /** Makes a pointer. */
+  S(int a);
+  ~S();
+};
+/** Of flags. */
+template <> struct S<bool> {
+  /** Makes a flag. */
+  S(int a);
+};
+struct Plain { /** \\copydoc S::S */ Plain(int a); };
+/** \\fn S::~S()
+ * Named. */
+";
+    let dir = Headers::new("constructors", &[("s.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["s.hpp"]}));
+    let names: Vec<String> = found
+        .items
+        .iter()
+        .flat_map(Item::walk)
+        .filter(|i| i.kind.is_callable())
+        .map(|i| i.qualified("::"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "S::S",
+            "S::~S",
+            "S::operator S",
+            "S<T *>::S",
+            "S<T *>::~S",
+            "S<bool>::S",
+            "Plain::Plain"
+        ]
+    );
+    let page = "```{cpp:auto-struct} S\n```\n\n{cpp:func}`S::S` {cpp:func}`S::~S`\n";
+    let run = build(&dir.0, json!({"paths": ["s.hpp"]}), &[("a.md", page)]).await;
+    let nodes = &run.documents[0].0.children;
+    let found = links(nodes);
+    assert!(
+        found.contains(&"S::S() -> #cpp.S.S".to_owned()),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&"S::~S() -> #cpp.S.~S".to_owned()),
+        "{found:?}"
+    );
+}

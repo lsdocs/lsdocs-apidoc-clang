@@ -600,3 +600,49 @@ template <class T> [[deprecated(\"Not f.\")]] void f(T t);
     assert_eq!(why("c::x").as_deref(), Some("Own."));
     assert_eq!(why("f").as_deref(), Some("Not f."));
 }
+
+/// A role of one of the languages finds what is of its kind in the others.
+#[tokio::test]
+async fn roles_across_languages() {
+    let header = "\
+#import <objc/NSObject.h>
+struct Glob {};
+class Ball {};
+union Both { int a; };
+enum class Color { red };
+enum Size { small };
+typedef int Number;
+namespace geo { struct Point {}; void draw(); }
+/** S. */
+@interface Shape
+@property int side;
+- (void)grow;
+@end
+/** D. */
+@protocol Drawn
+@end
+/** A. */
+@interface Shape (Area)
+@end
+";
+    let dir = Headers::new("roles-across", &[("a.hh", header)]);
+    let settings = json!({"paths": ["a.hh"], "extensions": {"hh": "obj-cpp"}});
+    let roles = "{obj-c:struct}`Glob` {obj-c:struct}`geo::Point` {obj-c:class}`Ball` \
+        {obj-c:union}`Both` {obj-c:enum}`Color` {obj-c:enum}`Size` {obj-c:enumerator}`Color::red` \
+        {obj-c:type}`Number` {obj-c:type}`Glob` {obj-c:type}`Color` {obj-c:func}`geo::draw` \
+        {obj-c:member}`Both::a` {cpp:class}`Shape` {cpp:type}`Shape` {cpp:type}`Drawn`\n";
+    let page = format!(
+        "```{{cpp:auto-header}} a.hh\n```\n\n```{{obj-c:auto-header}} a.hh\n```\n\n```{{cpp:auto-namespace}} geo\n```\n\n{roles}"
+    );
+    let run = build(&dir.0, settings, &[("a.md", &page)]).await;
+    let last = run.documents[0].0.children.last().unwrap();
+    let open: Vec<&str> = last
+        .descendants()
+        .filter_map(|n| match n {
+            Node::PendingReference(r) => Some(r.target.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(open, [""; 0]);
+    assert_eq!(links(std::slice::from_ref(last)).len(), 15);
+}

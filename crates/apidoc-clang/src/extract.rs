@@ -952,10 +952,7 @@ impl Spots {
     fn add(&mut self, items: &[Item], domain: &str, way: &mut Vec<usize>) {
         for (i, item) in items.iter().enumerate() {
             way.push(i);
-            let name = match item.kind.is_callable() {
-                true => bare(item.name()),
-                false => item.name(),
-            };
+            let name = item.name();
             let mut path = item.path.clone();
             path.pop();
             path.push(name.to_owned());
@@ -1884,7 +1881,7 @@ impl Walker<'_> {
     }
 
     fn function(&mut self, entity: &Entity, path: &[String], in_record: bool) -> Option<Item> {
-        let name = entity.get_name()?;
+        let name = own_name(entity)?;
         if self.seen(entity) {
             return None;
         }
@@ -2132,12 +2129,20 @@ pub(crate) fn path_of(entity: &Entity) -> Vec<String> {
 }
 
 /// The name of `entity`, with the arguments of a specialization of a class
-/// or variable template: `Vec<bool>`.
+/// or variable template: `Vec<bool>`. A constructor or destructor has them
+/// not, as it is written.
 fn own_name(entity: &Entity) -> Option<String> {
     if entity.get_kind() == EntityKind::ObjCCategoryDecl {
         return obj_c::category_name(entity);
     }
     let name = entity.get_name()?;
+    let kind = match entity.get_kind() {
+        EntityKind::FunctionTemplate => entity.get_template_kind()?,
+        kind => kind,
+    };
+    if matches!(kind, EntityKind::Constructor | EntityKind::Destructor) {
+        return Some(bare(&name).to_owned());
+    }
     let may_have = match entity.get_kind() {
         EntityKind::ClassTemplatePartialSpecialization => true,
         EntityKind::UnexposedDecl | EntityKind::NotImplemented | EntityKind::VarDecl => {

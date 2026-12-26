@@ -621,7 +621,16 @@ fn declares_the_vocabularies() {
     assert_eq!(takes(Lang::ObjC, "meth"), ["method", "class-method"]);
     assert_eq!(
         takes(Lang::ObjC, "type"),
-        ["type", "struct", "union", "enum", "class", "protocol"]
+        [
+            "type",
+            "struct",
+            "union",
+            "enum",
+            "class",
+            "protocol",
+            "enum-class",
+            "enum-struct"
+        ]
     );
     assert_eq!(cpp.construct("struct").unwrap().object_type, "class");
     assert_eq!(cpp.construct("variable").unwrap().object_type, "member");

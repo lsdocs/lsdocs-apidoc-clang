@@ -234,6 +234,24 @@ fn end_of_head(text: &str) -> usize {
     read_head(text).0
 }
 
+/// Whether `c` may be in a name.
+fn is_letter(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether the word `requires` after `before`, what a declaration has till
+/// then, starts an expression, whose braces are not those of a body, and not
+/// the condition of the declaration.
+fn is_expression(before: &str) -> bool {
+    let words = ["requires", "and", "or", "not"];
+    let signs = ["&&", "||", "!", "="];
+    let is_word = |word: &str| {
+        let start = before.strip_suffix(word);
+        start.is_some_and(|s| !s.ends_with(is_letter))
+    };
+    signs.iter().any(|sign| before.ends_with(sign)) || words.iter().any(|word| is_word(word))
+}
+
 /// [`end_of_head`], and whether a line before it may start another
 /// declaration.
 fn read_head(text: &str) -> (usize, bool) {
@@ -244,6 +262,11 @@ fn read_head(text: &str) -> (usize, bool) {
     let mut at = 0;
     let mut depth = 0usize;
     let mut may_be_two = false;
+    // Without comments, for what is before a word.
+    let mut last = String::new();
+    // Before and in the braces of a requires-expression.
+    let mut is_condition = false;
+    let mut braces = 0usize;
     while let Some(c) = text[at..].chars().next() {
         let (before, rest) = text.split_at(at);
         // `1'000`.
@@ -259,7 +282,26 @@ fn read_head(text: &str) -> (usize, bool) {
             at += skipped;
             continue;
         }
+        let word = rest.strip_prefix("requires").filter(|_| depth == 0);
+        if word.is_some_and(|after| !after.starts_with(is_letter)) && !last.ends_with(is_letter) {
+            is_condition |= is_expression(last.trim_end());
+        }
         match c {
+            '{' if braces > 0 || depth == 0 && is_condition => {
+                braces += 1;
+                is_condition = false;
+                depth += usize::from(braces == 1);
+                last.push(c);
+                at += 1;
+                continue;
+            }
+            '}' if braces > 0 => {
+                braces -= 1;
+                depth = depth.saturating_sub(usize::from(braces == 0));
+                last.push(c);
+                at += 1;
+                continue;
+            }
             ';' | '{' if depth == 0 => return (at, may_be_two),
             '}' if depth == 0 => return (before.trim_end().len(), may_be_two),
             _ => {}
@@ -275,6 +317,7 @@ fn read_head(text: &str) -> (usize, bool) {
             ')' | ']' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        last.push(c);
         at += c.len_utf8();
     }
     (text.len(), may_be_two)
@@ -362,6 +405,11 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut depth = 0usize;
     let mut params_seen = false;
+    // Before and in the braces of a requires-expression that is a condition,
+    // and not a value.
+    let mut is_condition = false;
+    let mut is_value = false;
+    let mut braces = 0usize;
     let mut last_end: Option<u32> = None;
     let mut i = 0;
     while i < tokens.len() {
@@ -382,6 +430,20 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
                 if depth == 0 && text == ")" {
                     params_seen = true;
                 }
+            }
+            "requires" if depth == 0 && !is_value => {
+                let before = pieces.last().map_or("", |piece| piece.text.as_str());
+                is_condition |= is_expression(before);
+            }
+            "=" if depth == 0 => is_value = stop == Stop::Whole,
+            "{" if braces > 0 || depth == 0 && is_condition => {
+                braces += 1;
+                is_condition = false;
+                depth += usize::from(braces == 1);
+            }
+            "}" if braces > 0 => {
+                braces -= 1;
+                depth = depth.saturating_sub(usize::from(braces == 0));
             }
             "{" if depth == 0 => {
                 if stop != Stop::Whole {
