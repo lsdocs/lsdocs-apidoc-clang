@@ -121,6 +121,7 @@
 
 mod extract;
 mod marks;
+mod obj_c;
 mod overloads;
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,8 @@ pub fn plugin() -> Plugin {
     lsdocs_apidoc_plugin::family(Clang, env!("CARGO_PKG_VERSION"))
 }
 
-/// C and C++ through libclang: the family of the `c` and `cpp` domains.
+/// C, C++ and Objective-C through libclang: the family of the `c`, `cpp`
+/// and `obj-c` domains.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Clang;
 
@@ -154,17 +156,8 @@ pub enum Lang {
     C,
     /// C++, the `cpp` domain.
     Cpp,
-}
-
-impl Lang {
-    /// The language a settings value names: `c` or `cpp`.
-    fn named(name: &str) -> Option<Self> {
-        match name {
-            "c" => Some(Lang::C),
-            "cpp" => Some(Lang::Cpp),
-            _ => None,
-        }
-    }
+    /// Objective-C, the `obj-c` domain.
+    ObjC,
 }
 
 impl Family for Clang {
@@ -175,7 +168,7 @@ impl Family for Clang {
     }
 
     fn languages(&self) -> &[Lang] {
-        &[Lang::C, Lang::Cpp]
+        &[Lang::C, Lang::Cpp, Lang::ObjC]
     }
 
     fn settings(&self) -> &[(&str, Kind)] {
@@ -185,7 +178,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "1".to_owned()
+        "2".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
@@ -199,9 +192,11 @@ impl Family for Clang {
     }
 
     /// An item in an `extern "C"` block of a C++ header is also `c`'s, by
-    /// its unqualified name.
+    /// its unqualified name, and so is what is C of an Objective-C header.
     fn also_in(&self, item: &Item) -> Vec<(String, Vec<String>)> {
-        if item.extra.get("linkage").map(String::as_str) == Some("C") {
+        if item.extra.contains_key(extract::IN_C) {
+            vec![("c".to_owned(), item.path.clone())]
+        } else if item.extra.get("linkage").map(String::as_str) == Some("C") {
             vec![("c".to_owned(), vec![item.name().to_owned()])]
         } else {
             Vec::new()
@@ -215,6 +210,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("args", Kind::Array),
     ("c_args", Kind::Array),
     ("cpp_args", Kind::Array),
+    ("obj_c_args", Kind::Array),
     ("extensions", Kind::Table),
 ];
 
@@ -223,6 +219,7 @@ impl Language for Lang {
         match self {
             Lang::C => "c",
             Lang::Cpp => "cpp",
+            Lang::ObjC => "obj-c",
         }
     }
 
@@ -230,16 +227,20 @@ impl Language for Lang {
         match self {
             Lang::C => "C",
             Lang::Cpp => "C++",
+            Lang::ObjC => "Objective-C",
         }
     }
 
     fn code_language(&self) -> &str {
-        self.domain()
+        match self {
+            Lang::ObjC => "objective-c",
+            _ => self.domain(),
+        }
     }
 
     fn separator(&self) -> &str {
         match self {
-            Lang::C => ".",
+            Lang::C | Lang::ObjC => ".",
             Lang::Cpp => "::",
         }
     }
@@ -293,7 +294,7 @@ impl Language for Lang {
     }
 }
 
-/// The `c` or `cpp` vocabulary.
+/// The vocabulary of `lang`: C's, with what the language adds.
 fn vocabulary(lang: Lang) -> Vocabulary {
     let cpp = lang == Lang::Cpp;
     let mut constructs = vec![
@@ -360,9 +361,33 @@ fn vocabulary(lang: Lang) -> Vocabulary {
             role("union", &["union"]),
             role("enum", &["enum"]),
             role("enumerator", &["enumerator"]),
-            role("type", &["type", "struct", "union", "enum"]),
-            role("obj", &[]),
         ]);
+        let mut types = vec!["type", "struct", "union", "enum"];
+        if lang == Lang::ObjC {
+            types.extend(["class", "protocol"]);
+            // Of the constructs of one kind, the first is what an item is
+            // that names none.
+            constructs.extend([
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("protocol", ItemKind::Interface, "protocol"),
+                Construct::new("category", ItemKind::Class, "category"),
+                Construct::new("method", ItemKind::Method, "method"),
+                Construct::new("class-method", ItemKind::Function, "class-method"),
+                Construct::new("property", ItemKind::Property, "property"),
+                Construct::new("ivar", ItemKind::Field, "ivar"),
+            ]);
+            roles.extend([
+                role("class", &["class"]),
+                role("protocol", &["protocol"]),
+                role("category", &["category"]),
+                role("meth", &["method", "class-method"]),
+                role("instance-meth", &["method"]),
+                role("class-meth", &["class-method"]),
+                role("prop", &["property"]),
+                role("ivar", &["ivar"]),
+            ]);
+        }
+        roles.extend([role("type", &types), role("obj", &[])]);
     }
     Vocabulary {
         constructs,
@@ -372,11 +397,11 @@ fn vocabulary(lang: Lang) -> Vocabulary {
             Alias::directive("var", "variable"),
             Alias::directive("type", "type-alias"),
         ],
-        domain_alias: None,
-        fallback: if cpp {
-            vec!["c".to_owned()]
-        } else {
-            Vec::new()
+        domain_alias: (lang == Lang::ObjC).then(|| "obj-cpp".to_owned()),
+        fallback: match lang {
+            Lang::C => Vec::new(),
+            Lang::Cpp => vec!["c".to_owned(), "obj-c".to_owned()],
+            Lang::ObjC => vec!["c".to_owned(), "cpp".to_owned()],
         },
     }
 }

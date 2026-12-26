@@ -14,7 +14,7 @@ use lsdocs_apidoc::index::{end_of_arguments, split_name};
 use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, Signature, SignatureLink, placeholder};
 
 /// Declarations longer than this put each parameter on its own line.
-const MAX_LINE: usize = 100;
+pub(crate) const MAX_LINE: usize = 100;
 
 /// Macro bodies and initializers longer than this are cut (`...`).
 const MAX_VALUE: usize = 80;
@@ -34,11 +34,11 @@ pub(crate) enum Stop {
 
 /// One piece of a declaration's text: a token, and whether whitespace
 /// came before it in the source.
-struct Piece {
-    text: String,
-    space: bool,
-    /// Where the token starts in the source; 0 for a body.
-    at: u32,
+pub(crate) struct Piece {
+    pub text: String,
+    pub space: bool,
+    /// Where the token starts in the source; 0 for one that is not there.
+    pub at: u32,
 }
 
 /// Whether what is at `location` comes from a macro. Its spelling location
@@ -310,7 +310,21 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             }
         }
     }
-    let mut types = types(entity, last_end.unwrap_or_default());
+    let end = last_end.unwrap_or_default();
+    Some(laid_out(entity, &pieces, head_end, end, wrap))
+}
+
+/// The signature of `entity` made of `pieces`, which end at `end` in the
+/// source, a line break after the one at `head_end`. `wrap` breaks lines,
+/// adding whitespace only.
+pub(crate) fn laid_out(
+    entity: &Entity,
+    pieces: &[Piece],
+    head_end: Option<usize>,
+    end: u32,
+    wrap: fn(&str) -> String,
+) -> Signature {
+    let mut types = types(entity, end);
     // The types named, by where in `out`.
     let mut named = Vec::new();
     let mut out = String::new();
@@ -331,7 +345,8 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     let links = named.into_iter().filter_map(|(at, mut link)| {
         let end = at + link.name.len();
         let arguments = &out[end..];
-        if arguments.trim_start().starts_with('<')
+        if link.is_template
+            && arguments.trim_start().starts_with('<')
             && let Some(length) = end_of_arguments(arguments.trim_start())
             && let Some(last) = link.target.last_mut()
         {
@@ -347,11 +362,11 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             role: link.role.to_owned(),
         })
     });
-    Some(Signature {
+    Signature {
         links: links.collect(),
         text: Some(text),
         ..Signature::default()
-    })
+    }
 }
 
 /// Where what is at `at` in `text` is in `laid_out`, which differs from it
@@ -368,6 +383,8 @@ struct Named {
     /// Its full path, without the arguments written after it.
     target: Vec<String>,
     role: &'static str,
+    /// Whether arguments after it may make it another item.
+    is_template: bool,
 }
 
 /// The types and concepts `entity` names before `end`, by where in the
@@ -390,7 +407,11 @@ fn types(entity: &Entity, end: u32) -> HashMap<u32, Named> {
         }
         if matches!(
             child.get_kind(),
-            EntityKind::TypeRef | EntityKind::TemplateRef
+            EntityKind::TypeRef
+                | EntityKind::TemplateRef
+                | EntityKind::ObjCClassRef
+                | EntityKind::ObjCSuperClassRef
+                | EntityKind::ObjCProtocolRef
         ) && let Some(at) = child.get_location().map(|l| l.get_file_location())
             && at.file == Some(file)
             && let Some(named) = child.get_reference().and_then(|r| named(&r))
@@ -412,6 +433,8 @@ fn named(entity: &Entity) -> Option<Named> {
     ) {
         return None;
     }
+    // One of clang's own: `instancetype`.
+    entity.get_location()?.get_expansion_location().file?;
     let name = entity.get_name()?;
     let mut target = path_of(entity);
     let last = target.pop()?;
@@ -426,11 +449,21 @@ fn named(entity: &Entity) -> Option<Named> {
     }
     target.push(last);
     // Which reads all of the declaration: not for each mention of a class.
-    let role = match may_be_concept(entity) && declares_concept(entity) {
-        true => "concept",
-        false => "type",
+    let role = match entity.get_kind() {
+        EntityKind::ObjCProtocolDecl => "protocol",
+        _ if may_be_concept(entity) && declares_concept(entity) => "concept",
+        _ => "type",
     };
-    Some(Named { name, target, role })
+    let is_template = !matches!(
+        entity.get_kind(),
+        EntityKind::ObjCInterfaceDecl | EntityKind::ObjCProtocolDecl
+    );
+    Some(Named {
+        name,
+        target,
+        role,
+        is_template,
+    })
 }
 
 /// A function declaration over [`MAX_LINE`] with its parameters one per

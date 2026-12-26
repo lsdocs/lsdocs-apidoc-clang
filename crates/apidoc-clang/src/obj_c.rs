@@ -1,0 +1,435 @@
+//! Objective-C's declarations and names, read from their text: what
+//! follows a declaration (`NS_SWIFT_NAME(...)`) is told from it by the
+//! grammar, and types are as written, whether clang knows them or not.
+
+use clang::Entity;
+use lsdocs_apidoc::{Param, ParamKind, Signature, Visibility};
+
+use crate::text::{self, MAX_LINE, Piece};
+
+/// A word of a declaration: a name, a number, or a punctuation mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Word<'a> {
+    text: &'a str,
+    /// Where it is in the text.
+    at: usize,
+    /// Whether whitespace or a comment is before it.
+    space: bool,
+}
+
+impl Word<'_> {
+    fn end(&self) -> usize {
+        self.at + self.text.len()
+    }
+
+    /// Whether it is a name.
+    fn is_name(&self) -> bool {
+        self.text
+            .starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+    }
+}
+
+/// The words of a text, comments left out.
+#[derive(Debug, Clone)]
+struct Words<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Iterator for Words<'a> {
+    type Item = Word<'a>;
+
+    fn next(&mut self) -> Option<Word<'a>> {
+        let from = self.at;
+        loop {
+            let rest = &self.text[self.at..];
+            let blank = rest.len() - rest.trim_start().len();
+            let comment = [("//", "\n"), ("/*", "*/")]
+                .iter()
+                .find_map(|(open, close)| {
+                    let inside = rest.strip_prefix(open)?;
+                    Some(
+                        inside
+                            .find(close)
+                            .map_or(rest.len(), |at| at + 2 + close.len()),
+                    )
+                });
+            match comment.unwrap_or(blank) {
+                0 => break,
+                length => self.at += length,
+            }
+        }
+        let rest = &self.text[self.at..];
+        let first = rest.chars().next()?;
+        let of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let length = if of_name(first) {
+            rest.find(|c| !of_name(c)).unwrap_or(rest.len())
+        } else if rest.starts_with("...") {
+            3
+        } else if first == '"' {
+            rest[1..].find('"').map_or(rest.len(), |at| at + 2)
+        } else {
+            first.len_utf8()
+        };
+        let word = Word {
+            text: &rest[..length],
+            at: self.at,
+            space: self.at > from,
+        };
+        self.at += length;
+        Some(word)
+    }
+}
+
+/// What a declaration declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum What {
+    Class,
+    Protocol,
+    Method,
+    ClassMethod,
+    Property,
+}
+
+/// A declaration, without what is not its own: macros, attributes, a body.
+#[derive(Debug)]
+pub(crate) struct Declared<'a> {
+    pub what: What,
+    /// The name; of a method, its selector.
+    pub name: String,
+    params: Vec<Param>,
+    words: Vec<Word<'a>>,
+    /// The parts of a method's selector: where each starts, and its colon.
+    parts: Vec<(usize, usize)>,
+}
+
+/// Reads the words of a declaration, those taken being its own.
+struct Reader<'a> {
+    words: Words<'a>,
+    taken: Vec<Word<'a>>,
+}
+
+impl<'a> Reader<'a> {
+    /// The word `ahead` of the next one.
+    fn peek(&self, ahead: usize) -> Option<Word<'a>> {
+        self.words.clone().nth(ahead)
+    }
+
+    /// Whether the next word is `text`.
+    fn is_next(&self, text: &str) -> bool {
+        self.peek(0).is_some_and(|w| w.text == text)
+    }
+
+    fn take(&mut self) -> Option<Word<'a>> {
+        let word = self.words.next()?;
+        self.taken.push(word);
+        Some(word)
+    }
+
+    /// Takes the next word if it is a name.
+    fn take_name(&mut self) -> Option<Word<'a>> {
+        self.peek(0).filter(Word::is_name)?;
+        self.take()
+    }
+
+    /// Takes what is in brackets, if `open` is next, and gives what they
+    /// hold.
+    fn take_group(&mut self, open: &str) -> Option<String> {
+        self.is_next(open).then_some(())?;
+        let from = self.taken.len();
+        let mut depth = 0usize;
+        while let Some(word) = self.take() {
+            match word.text {
+                "(" | "[" | "{" | "<" => depth += 1,
+                ")" | "]" | "}" | ">" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let inside = &self.taken[from + 1..];
+        Some(joined(&inside[..inside.len().saturating_sub(1)]))
+    }
+}
+
+/// The text of `words`, spaced in one way.
+fn joined(words: &[Word]) -> String {
+    let mut out = String::new();
+    for word in words {
+        if word.space && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word.text);
+    }
+    out
+}
+
+/// The declaration `text` starts with. A property's name is at `name`, if
+/// that is known.
+pub(crate) fn read(text: &str, name: Option<usize>) -> Option<Declared<'_>> {
+    let mut reader = Reader {
+        words: Words { text, at: 0 },
+        taken: Vec::new(),
+    };
+    match reader.take()?.text {
+        "-" => method(reader, What::Method),
+        "+" => method(reader, What::ClassMethod),
+        "@" => match reader.take().filter(|w| !w.space)?.text {
+            "interface" => {
+                let name = reader.take_name()?.text.to_owned();
+                reader.take_group("<");
+                if reader.is_next(":") {
+                    reader.take();
+                    reader.take_name();
+                    // Its arguments, and the protocols.
+                    while reader.take_group("<").is_some() {}
+                }
+                Some(reader.declared(What::Class, name))
+            }
+            "protocol" => {
+                let name = reader.take_name()?.text.to_owned();
+                reader.take_group("<");
+                Some(reader.declared(What::Protocol, name))
+            }
+            "property" => property(reader, name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl<'a> Reader<'a> {
+    fn declared(self, what: What, name: String) -> Declared<'a> {
+        Declared {
+            what,
+            name,
+            params: Vec::new(),
+            words: self.taken,
+            parts: Vec::new(),
+        }
+    }
+}
+
+/// The method whose sign `reader` has taken.
+fn method(mut reader: Reader<'_>, what: What) -> Option<Declared<'_>> {
+    reader.take_group("(");
+    let mut name = String::new();
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    loop {
+        // `:` alone is a part too, and a name one if a `:` follows, or it
+        // is all there is.
+        let colon = |ahead| reader.peek(ahead).is_some_and(|w| w.text == ":");
+        let named = reader.peek(0).is_some_and(|w| w.is_name());
+        if !(colon(0) || named && (colon(1) || name.is_empty())) {
+            break;
+        }
+        let part = reader.take_name();
+        name.push_str(part.map_or("", |w| w.text));
+        if !reader.is_next(":") {
+            break;
+        }
+        let colon = reader.take()?;
+        name.push(':');
+        parts.push((part.unwrap_or(colon).at, colon.at));
+        let ty = reader.take_group("(");
+        // `(int)__unused n`, `(int)__attribute__((unused)) n`.
+        while reader.peek(0).is_some_and(|w| w.text.starts_with("__")) {
+            let after = reader.peek(1);
+            if !after.is_some_and(|w| w.is_name() || w.text == "(") {
+                break;
+            }
+            reader.take();
+            reader.take_group("(");
+        }
+        params.push(Param {
+            name: reader.take_name().map_or("", |w| w.text).to_owned(),
+            ty: Some(ty.unwrap_or_else(|| "id".to_owned())),
+            default: None,
+            kind: ParamKind::Normal,
+        });
+    }
+    if name.is_empty() {
+        return None;
+    }
+    if reader.is_next(",") && reader.peek(1).is_some_and(|w| w.text == "...") {
+        reader.take();
+        reader.take();
+        params.push(Param {
+            name: String::new(),
+            ty: Some("...".to_owned()),
+            default: None,
+            kind: ParamKind::Variadic,
+        });
+    }
+    Some(Declared {
+        params,
+        parts,
+        ..reader.declared(what, name)
+    })
+}
+
+/// The property whose keyword `reader` has taken, with its name at `name`.
+fn property(mut reader: Reader<'_>, name: Option<usize>) -> Option<Declared<'_>> {
+    reader.take_group("(");
+    let start = reader.taken.len();
+    // How deep each word is in brackets.
+    let mut depths = Vec::new();
+    let mut depth = 0usize;
+    while !(depth == 0 && reader.is_next(";")) {
+        let Some(word) = reader.take() else {
+            break;
+        };
+        match word.text {
+            "(" | "[" | "{" | "<" => {
+                depths.push(depth);
+                depth += 1;
+            }
+            ")" | "]" | "}" | ">" => {
+                depth = depth.saturating_sub(1);
+                depths.push(depth);
+            }
+            _ => depths.push(depth),
+        }
+    }
+    let words = reader.taken.split_off(start);
+    let at = match name {
+        Some(name) => words.iter().position(|w| w.at == name)?,
+        None => property_name(&words, &depths)?,
+    };
+    let name = words[at].text.to_owned();
+    // `int *first, second`: the others are left out.
+    let commas = |to: usize| (0..to).filter(|&i| depths[i] == 0 && words[i].text == ",");
+    match (commas(at).next(), commas(at).next_back()) {
+        (Some(first), Some(last)) => {
+            let star = (0..first).find(|&i| depths[i] == 0 && words[i].text == "*");
+            let end = star.unwrap_or(first.saturating_sub(1));
+            reader.taken.extend(&words[..end]);
+            reader.taken.extend(&words[last + 1..=at]);
+        }
+        _ => reader.taken.extend(&words[..=at]),
+    }
+    // What closes the brackets it is in, and what it is given then: the
+    // parameters of a block, the size of an array.
+    let mut end = at + 1;
+    while end < words.len()
+        && (depths[end] > 0
+            || words[end].text == ")"
+            || words[end].text == "["
+            || depths[at] > 0 && words[end].text == "(" && words[end - 1].text == ")"
+            || words[end].text == "]")
+    {
+        end += 1;
+    }
+    reader.taken.extend(&words[at + 1..end]);
+    Some(reader.declared(What::Property, name))
+}
+
+/// Which of `words` is the name they declare, if clang does not say: the
+/// last that is no macro, or the one of a block.
+fn property_name(words: &[Word], depths: &[usize]) -> Option<usize> {
+    let of_block = words
+        .windows(3)
+        .position(|w| w[0].text == "(" && matches!(w[1].text, "^" | "*") && w[2].is_name());
+    if let Some(at) = of_block {
+        return Some(at + 2);
+    }
+    let is_macro = |text: &str| text.contains('_') && !text.contains(char::is_lowercase);
+    let names = || (0..words.len()).filter(|&i| depths[i] == 0 && words[i].is_name());
+    names()
+        .rfind(|&i| !is_macro(words[i].text))
+        .or_else(|| names().next_back())
+}
+
+/// The signature of `entity`, whose declaration starts at `start` of
+/// `source`: as written, `@optional` above it if it is.
+pub(crate) fn signature(entity: &Entity, source: &str, start: usize) -> Option<Signature> {
+    let name = entity.get_location()?.get_expansion_location().offset as usize;
+    let text = source.get(start..)?;
+    let declared = read(text, name.checked_sub(start))?;
+    let optional = entity.is_objc_optional();
+    let mut pieces = Vec::new();
+    if optional {
+        pieces.push(Piece {
+            text: "@optional".to_owned(),
+            space: false,
+            at: 0,
+        });
+    }
+    for word in &declared.words {
+        pieces.push(Piece {
+            text: word.text.to_owned(),
+            space: word.space,
+            at: u32::try_from(start + word.at).ok()?,
+        });
+    }
+    let end = u32::try_from(start + declared.words.last()?.end()).ok()?;
+    let signature = text::laid_out(entity, &pieces, optional.then_some(0), end, aligned);
+    Some(Signature {
+        params: declared.params,
+        ..signature
+    })
+}
+
+/// A method over [`MAX_LINE`] with a part of its selector on each line, the
+/// colons below each other, as far as the first is long enough.
+fn aligned(text: &str) -> String {
+    let start = text.rfind('\n').map_or(0, |at| at + 1);
+    let line = &text[start..];
+    let parts = match read(line, None) {
+        Some(declared) if line.len() > MAX_LINE => declared.parts,
+        _ => return text.to_owned(),
+    };
+    let Some(&(_, colon)) = parts.first() else {
+        return text.to_owned();
+    };
+    let mut out = text[..start].to_owned();
+    let ends = parts.iter().skip(1).map(|(at, _)| *at).chain([line.len()]);
+    for (i, ((from, own), end)) in parts.iter().zip(ends).enumerate() {
+        let from = if i == 0 { 0 } else { *from };
+        if i > 0 {
+            out.push('\n');
+            out.push_str(&" ".repeat(colon.saturating_sub(own - from).max(4)));
+        }
+        out.push_str(line[from..end].trim_end());
+    }
+    out
+}
+
+/// Where `@public` and the like are among the instance variables of the
+/// class `text` starts with, and what they make of those after them.
+pub(crate) fn visibilities(text: &str) -> Vec<(usize, Visibility)> {
+    let mut out = Vec::new();
+    let Some(declared) = read(text, None) else {
+        return out;
+    };
+    let at = declared.words.last().map_or(0, Word::end);
+    let mut words = Words { text, at };
+    if words.next().is_none_or(|w| w.text != "{") {
+        return out;
+    }
+    let mut depth = 1usize;
+    let mut before = "";
+    for word in words {
+        match word.text {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        if before == "@" {
+            let visibility = match word.text {
+                "public" => Some(Visibility::Public),
+                "protected" => Some(Visibility::Protected),
+                "private" | "package" => Some(Visibility::Private),
+                _ => None,
+            };
+            out.extend(visibility.map(|v| (word.at, v)));
+        }
+        before = word.text;
+    }
+    out
+}

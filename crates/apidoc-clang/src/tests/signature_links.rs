@@ -7,7 +7,7 @@ fn linked(items: &[Item], path: &str) -> Vec<String> {
     linked_in(find(items, path))
 }
 
-fn linked_in(item: &Item) -> Vec<String> {
+pub(super) fn linked_in(item: &Item) -> Vec<String> {
     let signature = item.signature.as_ref().unwrap();
     let text = signature.text.as_deref().unwrap();
     let of = |at: [u32; 2]| &text[at[0] as usize..at[1] as usize];
