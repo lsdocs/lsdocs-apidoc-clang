@@ -277,3 +277,66 @@ async fn placed_types_are_links() {
         .collect();
     assert_eq!(urls, ["#cpp.Vec<bool>", "#cpp.Vec", "#c.point", "? Gone"]);
 }
+
+/// libclang's range of a function may end at its name, or before `requires`.
+#[test]
+fn whole_signatures_of_functions() {
+    let header = "\
+#define NOTHING
+#define AFTER(x)
+struct Id {};
+template <class T> concept Shape = true;
+template <class T> auto a(T t) -> decltype(t);
+template <class T> auto b(T t = {1}) noexcept -> decltype(Id{}, t) requires Shape<T>;
+template <class T> void c(T t) /* why; */ requires Shape<T>;
+template <class T> void d(T t) requires Shape<T> { return; }
+auto e(int n) -> decltype(n);
+auto f(int n) -> decltype(n) { return n; }
+template <class T> struct S {
+  auto g(T t) const -> decltype(t);
+  void h() const requires Shape<T>;
+  S(int n) requires Shape<T> : x(n) {}
+  static auto i() -> decltype(Id{});
+  auto operator()(T t) -> decltype(t);
+  int x;
+};
+int j(), k(int);
+void l(int n) NOTHING;
+void m() AFTER(1);
+typedef int Made(int);
+Made n;
+auto o() -> Id;
+";
+    let dir = Headers::new("whole-signatures", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let shown = |path: &str| {
+        let signature = Lang::Cpp.signature(find(&found.items, path));
+        signature.replace("template <class T>\n", "")
+    };
+    for (path, expected) in [
+        ("a", "auto a(T t) -> decltype(t)"),
+        (
+            "b",
+            "auto b(T t = {1}) noexcept -> decltype(Id{}, t) requires Shape<T>",
+        ),
+        ("c", "void c(T t) requires Shape<T>"),
+        ("d", "void d(T t) requires Shape<T>"),
+        ("e", "auto e(int n) -> decltype(n)"),
+        ("f", "auto f(int n) -> decltype(n)"),
+        ("S::g", "auto g(T t) const -> decltype(t)"),
+        ("S::h", "void h() const requires Shape<T>"),
+        ("S::S<T>", "S(int n) requires Shape<T>"),
+        ("S::i", "static auto i() -> decltype(Id{})"),
+        ("S::operator()", "auto operator()(T t) -> decltype(t)"),
+        ("j", "int j()"),
+        ("l", "void l(int n)"),
+        ("m", "void m()"),
+        ("n", "Made n"),
+        ("o", "auto o() -> Id"),
+    ] {
+        assert_eq!(shown(path), expected);
+    }
+    // What is added has its links.
+    assert_eq!(linked(&found.items, "S::i"), ["Id -> Id (type)"]);
+}

@@ -58,6 +58,7 @@ pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
     let Some(range) = entity.get_range() else {
         return around_name(entity);
     };
+    let range = whole_head(entity, range);
     let start = range.get_start();
     if !in_macro(&start) {
         return Some(range);
@@ -67,6 +68,61 @@ pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
     let from = used.file?.get_offset_location(used.offset);
     let to = end.file?.get_offset_location(end.offset);
     Some(SourceRange::new(from, to))
+}
+
+/// `range`, where `entity` is written by libclang, with the end of a
+/// function's head it leaves out: all after the name if it returns a
+/// `decltype`, and in libclang 10 what is after `requires`.
+fn whole_head<'tu>(entity: &Entity<'tu>, range: SourceRange<'tu>) -> SourceRange<'tu> {
+    let is_function = matches!(
+        entity.get_kind(),
+        EntityKind::FunctionDecl
+            | EntityKind::FunctionTemplate
+            | EntityKind::Method
+            | EntityKind::Constructor
+            | EntityKind::ConversionFunction
+    );
+    let whole = || {
+        let end = range.get_end().get_expansion_location();
+        let file = end.file?;
+        let source = file.get_contents()?;
+        let after = source.get(end.offset as usize..)?;
+        let rest = after_comments(after);
+        let is_condition = rest
+            .strip_prefix("requires")
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        if !(is_condition || rest.starts_with('(') || rest.starts_with("->")) {
+            return None;
+        }
+        let end = end.offset + u32::try_from(end_of_head(after)).ok()?;
+        Some(SourceRange::new(
+            range.get_start(),
+            file.get_offset_location(end),
+        ))
+    };
+    is_function.then(whole).flatten().unwrap_or(range)
+}
+
+/// `text` from its first word on.
+fn after_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        match comment(text) {
+            0 => return text,
+            length => text = &text[length..],
+        }
+    }
+}
+
+/// How long the comment is that `text` starts with.
+fn comment(text: &str) -> usize {
+    let comments = [("/*", "*/"), ("//", "\n")];
+    let of = comments.iter().find(|(start, _)| text.starts_with(start));
+    of.map_or(0, |(start, end)| {
+        let inside = &text[start.len()..];
+        let length = inside.find(end).map(|at| start.len() + at + end.len());
+        length.unwrap_or(text.len())
+    })
 }
 
 /// Where the function `entity` is written, by its name and parameters: from
@@ -122,22 +178,19 @@ fn around_name<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
 /// Where the body or `;` is that ends the declaration `text` is the rest of.
 fn end_of_head(text: &str) -> usize {
     let mut at = 0;
+    let mut depth = 0usize;
     while let Some(c) = text[at..].chars().next() {
-        let rest = &text[at..];
-        let comment = [("/*", "*/"), ("//", "\n")]
-            .iter()
-            .find(|(start, _)| rest.starts_with(start));
-        if let Some((start, end)) = comment {
-            let inside = &rest[start.len()..];
-            let Some(length) = inside.find(end) else {
-                break;
-            };
-            at += start.len() + length + end.len();
-        } else if matches!(c, ';' | '{') {
-            return at;
-        } else {
-            at += c.len_utf8();
+        match (c, comment(&text[at..])) {
+            (_, length @ 1..) => {
+                at += length;
+                continue;
+            }
+            ('(' | '[', _) => depth += 1,
+            (')' | ']', _) => depth = depth.saturating_sub(1),
+            (';' | '{', _) if depth == 0 => return at,
+            _ => {}
         }
+        at += c.len_utf8();
     }
     text.len()
 }
