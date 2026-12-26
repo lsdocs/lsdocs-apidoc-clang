@@ -288,8 +288,6 @@ fn obj_cpp_without_apples_headers() {
 namespace kit {
 /// Makes one.
 UIColor *make(UIView *view, NSString *name) NS_SWIFT_NAME(f(a:b:));
-template <class T> concept MY_CONCEPT = true;
-template <class T> auto pick(T t) -> decltype(t) requires MY_CONCEPT<T>;
 }
 @interface View : UIView
 @property (nonatomic, weak) id<UITableViewDelegate> delegate;
@@ -307,11 +305,6 @@ int old(void) __deprecated_msg(\"Older.\");
     assert_eq!(
         cpp("kit::make"),
         "UIColor *make(UIView *view, NSString *name)"
-    );
-    assert!(
-        cpp("kit::pick").ends_with("requires MY_CONCEPT<T>"),
-        "{}",
-        cpp("kit::pick")
     );
     assert_eq!(cpp("Edge"), "typedef NS_OPTIONS(NSUInteger, Edge)");
     assert_eq!(cpp("Edge::EdgeTop"), "EdgeTop = 1 << 0");
@@ -396,6 +389,23 @@ template <int N> struct Num {};
         Lang::ObjC.signature(method),
         "- (void)a:(Num<sizeof(v->p)>)x with:(int)y"
     );
+}
+
+/// libclang 10 does not give the whole of such a declaration.
+#[test]
+fn conditions_are_no_macros() {
+    for text in [
+        "auto pick(T t) -> MY_TYPE",
+        "void pick(T t) requires MY_CONCEPT<T>",
+        "auto pick(T t) -> decltype(t) requires MY_CONCEPT<T>",
+    ] {
+        let mut signature = lsdocs_apidoc::Signature {
+            text: Some(text.to_owned()),
+            ..lsdocs_apidoc::Signature::default()
+        };
+        crate::obj_c::without_macros(&mut signature, "pick", false);
+        assert_eq!(signature.text.as_deref(), Some(text));
+    }
 }
 
 /// In C++, Apple's macro makes a type and an enum without a name.

@@ -591,8 +591,7 @@ impl Walker<'_> {
             of_kind.filter_map(|c| {
                 let name = c.get_location()?;
                 let used = name.get_expansion_location();
-                let is_macros = used != name.get_spelling_location();
-                (is_macros && self.in_header(c)).then_some((used.offset, *c))
+                (text::in_macro(&name) && self.in_header(c)).then_some((used.offset, *c))
             })
         };
         if !self.obj_c {
