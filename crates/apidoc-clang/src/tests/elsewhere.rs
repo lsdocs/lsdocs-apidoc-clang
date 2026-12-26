@@ -1,7 +1,7 @@
 //! Comments that say something of other lines than the declaration below
 //! them: `\fn` and the like, `\cond`, and the braces of groups.
 
-use lsdocs_apidoc::{Item, Visibility};
+use lsdocs_apidoc::{DocNode, Item, Visibility};
 use serde_json::json;
 
 use super::{Headers, find};
@@ -509,9 +509,87 @@ fn comments_that_define_a_group_describe_it() {
                 ("net".into(), "Net".into(), "Other.".into()),
             ],
         ),
+        // Several of them, or something else, in one comment.
+        (
+            "/** Of io.\n * \\defgroup io IO\n * Text.\n * \\defgroup net Net\n * Other. */\nint a;",
+            vec![
+                ("io".into(), "IO".into(), "Of io.\nText.".into()),
+                ("net".into(), "Net".into(), "Other.".into()),
+            ],
+        ),
+        (
+            "/** \\file a.hpp\n * \\brief File.\n * \\defgroup io IO\n * Text. */\nint a;",
+            one("IO", "Text."),
+        ),
+        // Hidden ones have no title either.
+        (
+            "/** \\internal\n * \\defgroup io IO\n * Text. */\nint a;",
+            vec![],
+        ),
+        (
+            "/** \\defgroup io IO\n * \\private\n * Text. */\nint a;",
+            vec![],
+        ),
+        // What follows the title on its line.
+        (
+            "/** \\defgroup io IO @{ Text. */\nint a;\n/** @} */",
+            one("IO", "Text."),
+        ),
+        (
+            "/** \\defgroup io IO \\internal Secret.\n * More. */\nint a;",
+            one("IO", ""),
+        ),
+        (
+            "/** \\defgroup io a@b \\c x */\nint a;",
+            one("a@b \\c x", ""),
+        ),
     ] {
         assert_eq!(described(source), expected, "{source}");
     }
+}
+
+/// The brace may have text after it.
+#[test]
+fn a_brace_after_a_title() {
+    let source = "/** \\defgroup io IO @{ Text. */\nint a;\n/** @} */\nint b;";
+    let dir = Headers::new("brace-after", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."]}));
+    assert_eq!(find(&found.items, "a").groups, ["io"]);
+    assert_eq!(find(&found.items, "b").groups, [""; 0]);
+}
+
+/// With `private`, all is shown.
+#[test]
+fn hidden_groups_with_private() {
+    let source = "/** \\internal\n * \\defgroup io IO\n * Text. */\nint a;";
+    let dir = Headers::new("hidden-groups", &[("a.hpp", source)]);
+    let found = dir.extract(json!({"paths": ["."], "private": true}));
+    let [group] = &found.groups[..] else {
+        panic!("{:?}", found.groups)
+    };
+    assert_eq!(group.title.as_deref(), Some("IO"));
+    assert_eq!(group.docs.as_deref(), Some("Text."));
+}
+
+/// A label, and the method of a class, as in an item's comment.
+#[test]
+fn exact_references_in_a_groups_text() {
+    let source = "/** \\defgroup io IO\n * \\section sec Sec\n * See \\ref sec and \\ref +[Shape make]. */\n\
+                  @interface Shape\n+ (id)make;\n@end\n";
+    let dir = Headers::new("group-labels", &[("a.h", source)]);
+    let found = dir.extract(json!({"paths": ["."], "extensions": {"h": "obj-c"}}));
+    let [group] = &found.groups[..] else {
+        panic!("{:?}", found.groups)
+    };
+    let roles: Vec<String> = group
+        .docs_nodes
+        .iter()
+        .filter_map(|n| match &n.node {
+            DocNode::Role { domain, role, .. } => Some(format!("{domain}:{role}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roles, ["std:ref", "obj-c:class-meth"]);
 }
 
 #[test]
@@ -525,5 +603,8 @@ fn names_in_a_groups_text() {
     assert_eq!(group.scope, ["ns"]);
     assert_eq!(group.docs_nodes.len(), 1);
     let location = group.location.as_ref().unwrap();
-    assert_eq!((location.file.as_str(), location.line), ("./a.hpp", Some(2)));
+    assert_eq!(
+        (location.file.as_str(), location.line),
+        ("./a.hpp", Some(2))
+    );
 }

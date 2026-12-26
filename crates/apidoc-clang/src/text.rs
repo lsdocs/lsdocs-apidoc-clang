@@ -909,6 +909,47 @@ impl<'a> Own<'a> {
         own
     }
 
+    /// The title of the `nth` group the comment `raw` defines, and the lines
+    /// about it: up to what else the comment documents, and for the first of
+    /// all, those before it. `None` if it is hidden.
+    fn of_group(raw: &'a str, nth: usize, internal: bool) -> Option<(&'a str, Self)> {
+        let lines: Vec<Line<'a>> = comments(raw).into_iter().flatten().collect();
+        let mut code = Code::default();
+        let parts: Vec<(usize, bool)> = lines
+            .iter()
+            .filter(|(_, line)| !code.holds(line))
+            .filter_map(|(at, line)| {
+                let is_group = group_defined(line).is_some();
+                let is_part = is_group
+                    || naming(line).is_some()
+                    || command(line.trim_start()).is_some_and(|name| ELSEWHERE.contains(&name));
+                is_part.then_some((*at, is_group))
+            })
+            .collect();
+        let part = (0..parts.len()).filter(|&i| parts[i].1).nth(nth)?;
+        let line = parts[part].0;
+        let from = if part == 0 { 0 } else { line };
+        let to = parts.get(part + 1).map_or(raw.len() + 1, |(at, _)| *at);
+        let mut own = Self::default();
+        own.add(lines);
+        if own.private && !internal {
+            return None;
+        }
+        own.lines.retain(|p| from <= p.line.0 && p.line.0 < to);
+        let at = own.lines.iter().position(|p| p.line.0 == line)?;
+        let defined = &mut own.lines[at];
+        if defined.internal && !internal {
+            return None;
+        }
+        let text = defined.line.1;
+        let group = group_defined(text)?;
+        defined.line = (line + group.rest, &text[group.rest..]);
+        if defined.line.1.is_empty() {
+            own.lines.remove(at);
+        }
+        Some((group.title, own))
+    }
+
     /// Adds the lines of one comment: `\internal` ends with it.
     fn add(&mut self, lines: Vec<Line<'a>>) {
         let mut code = Code::default();
@@ -1133,8 +1174,8 @@ pub(crate) enum Of<'a> {
     Item(Option<&'a str>),
     /// Its file (see [`file_comment`]).
     File,
-    /// The group it defines.
-    Group,
+    /// The group it defines, of several that at this place.
+    Group(usize),
 }
 
 /// The text of a comment without its markers, and where it is in it.
@@ -1165,14 +1206,13 @@ impl Stripped {
     fn read(raw: &str, of: Of<'_>, internal: bool) -> Self {
         let own = match of {
             Of::Item(name) => Own::read(raw, name),
-            Of::File | Of::Group => {
+            Of::Group(nth) => match Own::of_group(raw, nth, internal) {
+                Some((_, own)) => own,
+                None => return Self::default(),
+            },
+            Of::File => {
                 let mut lines: Vec<Line<'_>> = comments(raw).into_iter().flatten().collect();
-                let mut code = Code::default();
-                let is_first = |(_, line): &Line<'_>| match of {
-                    Of::Group => !code.holds(line) && group_defined(line).is_some(),
-                    _ => is_file_line(line),
-                };
-                let Some(at) = lines.iter().position(is_first) else {
+                let Some(at) = lines.iter().position(|(_, l)| is_file_line(l)) else {
                     return Self::default();
                 };
                 lines.remove(at);
@@ -1937,22 +1977,55 @@ pub(crate) fn file_comment(source: &str, internal: bool) -> Option<(String, (usi
     (!text.is_empty()).then_some((text, range))
 }
 
-/// The name and the title of the group that `line` of a comment defines.
-pub(crate) fn group_defined(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim();
-    let command = command(line).filter(|c| GROUPS.contains(c))?;
-    let rest = line[1 + command.len()..].trim_start();
-    let (name, title) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let title = title.trim();
-    // The brace that opens it may be on its line.
-    let brace = ["@{", "\\{"].iter().find_map(|b| title.strip_suffix(b));
-    let title = brace.map_or(title, str::trim_end);
-    (!name.is_empty() && !matches!(name, "@{" | "\\{")).then_some((name, title))
+/// A line of a comment that defines a group.
+#[derive(Debug)]
+pub(crate) struct GroupLine<'a> {
+    pub name: &'a str,
+    /// Its title, maybe empty.
+    pub title: &'a str,
+    /// Whether the brace that opens the group is on the line.
+    pub opens: bool,
+    /// Where what follows the title starts in the line.
+    rest: usize,
 }
 
-/// The text of the comment `raw` that defines a group.
-pub(crate) fn group_text(raw: &str, internal: bool) -> String {
-    Stripped::read(raw, Of::Group, internal).text
+/// What `line` of a comment says of the group it defines.
+pub(crate) fn group_defined(line: &str) -> Option<GroupLine<'_>> {
+    let start = indent(line);
+    let command = command(&line[start..]).filter(|c| GROUPS.contains(c))?;
+    let after = |at: usize| at + indent(&line[at..]);
+    let from = after(start + 1 + command.len());
+    let is_brace = |at: usize| {
+        let is_word = line[..at].ends_with([' ', '\t']);
+        is_word && (line[at..].starts_with("@{") || line[at..].starts_with("\\{"))
+    };
+    let brace = (from..line.len()).find(|&at| line.is_char_boundary(at) && is_brace(at));
+    let head = &line[..brace.unwrap_or(line.len())];
+    let length = head[from..].find([' ', '\t']);
+    let name = &head[from..length.map_or(head.len(), |length| from + length)];
+    (!name.is_empty()).then(|| GroupLine {
+        name,
+        title: head[from + name.len()..].trim(),
+        opens: brace.is_some(),
+        rest: brace.map_or(line.len(), |at| after(at + 2)),
+    })
+}
+
+/// What a comment says of a group it defines.
+#[derive(Debug, Default)]
+pub(crate) struct GroupComment {
+    pub title: String,
+    pub text: String,
+}
+
+/// What the comment `raw` says of the `nth` group it defines, with its
+/// internal text if `internal`; `None` if it is hidden.
+pub(crate) fn group_comment(raw: &str, nth: usize, internal: bool) -> Option<GroupComment> {
+    let (title, own) = Own::of_group(raw, nth, internal)?;
+    Some(GroupComment {
+        title: title.to_owned(),
+        text: Stripped::dedent(&own.shown(internal)).text,
+    })
 }
 
 /// Whether `line`, without comment markers, is a `@file` command.

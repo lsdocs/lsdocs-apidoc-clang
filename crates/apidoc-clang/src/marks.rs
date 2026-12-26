@@ -58,7 +58,8 @@ pub(crate) struct Marks {
 #[derive(Debug, Clone)]
 pub(crate) struct Defined {
     pub name: String,
-    pub title: String,
+    /// Which of those of its comment it is, from 0.
+    pub nth: usize,
     /// Where the comment is in the header.
     pub range: (usize, usize),
     /// The line of the command, from 1.
@@ -391,7 +392,11 @@ fn opens(text: &str) -> bool {
         command(text),
         Some("defgroup" | "addtogroup" | "weakgroup" | "ingroup" | "name")
     );
-    text.starts_with("@{") || ends("@{") || text == "\\{" || groups && ends("\\{")
+    text.starts_with("@{")
+        || ends("@{")
+        || text == "\\{"
+        || groups && ends("\\{")
+        || text::group_defined(text).is_some_and(|group| group.opens)
 }
 
 /// Whether `text`, a line of a comment, has the brace that closes a group:
@@ -453,14 +458,15 @@ impl Marks {
                             }
                         }
                         Some(name) if text::GROUPS.contains(&name) => {
-                            let Some((name, title)) = text::group_defined(text) else {
+                            let Some(group) = text::group_defined(text) else {
                                 continue;
                             };
-                            defined.push(name.to_owned());
+                            let nth = defined.len();
+                            defined.push(group.name.to_owned());
                             if conds.is_empty() {
                                 marks.defined.push(Defined {
-                                    name: name.to_owned(),
-                                    title: title.to_owned(),
+                                    name: group.name.to_owned(),
+                                    nth,
                                     range: (from, to),
                                     line,
                                 });
