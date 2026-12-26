@@ -342,3 +342,251 @@ fn a_cpp_header_with_a_class_says_so() {
         "{problems:?}"
     );
 }
+
+/// What C++ has that looks like a macro, or is written like one.
+#[test]
+fn cpp_signatures_keep_what_is_theirs() {
+    let header = "\
+#import <Foundation/Foundation.h>
+struct MY_BASE {}; struct IUNKNOWN {}; struct A1 {};
+namespace STL { typedef unsigned char BYTE_T; struct VEC {}; }
+class Listener : public IUNKNOWN, public MY_BASE {};
+struct Two : A1, MY_BASE {};
+class Four final : public MY_BASE {};
+struct Three : public STL::VEC {};
+enum class Way : STL::BYTE_T { Up };
+struct Ops {
+  ~Ops() NS_SWIFT_NAME(d());
+  bool operator==(const Ops &other) const NS_SWIFT_NAME(eq(_:));
+  Ops *operator->() NS_SWIFT_NAME(to());
+  explicit operator bool() const NS_SWIFT_NAME(b());
+  int bits : 3 NS_SWIFT_NAME(c);
+  int *p;
+};
+void quoted(char c = '\"', int n = 1'000) NS_SWIFT_NAME(q());
+extern Ops *v;
+template <int N> struct Num {};
+@interface Shape : NSObject
+- (void)a:(Num<sizeof(v->p)>)x with:(int)y;
+@end
+";
+    let (_dir, _, found) = mixed("obj-cpp-signatures", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let cpp = |path: &str| Lang::Cpp.signature(find(&found.items[..1], path));
+    assert_eq!(
+        cpp("Listener"),
+        "class Listener : public IUNKNOWN, public MY_BASE"
+    );
+    assert_eq!(cpp("Two"), "struct Two : A1, MY_BASE");
+    assert_eq!(cpp("Four"), "class Four final : public MY_BASE");
+    assert_eq!(cpp("Three"), "struct Three : public STL::VEC");
+    assert_eq!(cpp("Way"), "enum class Way : STL::BYTE_T");
+    assert_eq!(linked_in(find(&found.items, "Listener")).len(), 2);
+    assert_eq!(cpp("Ops::~Ops"), "~Ops()");
+    assert_eq!(
+        cpp("Ops::operator=="),
+        "bool operator==(const Ops &other) const"
+    );
+    assert_eq!(cpp("Ops::operator->"), "Ops *operator->()");
+    assert_eq!(cpp("Ops::operator bool"), "explicit operator bool() const");
+    assert_eq!(cpp("Ops::bits"), "int bits : 3");
+    assert_eq!(cpp("quoted"), "void quoted(char c = '\"', int n = 1'000)");
+    let method = find(&found.items, "Shape::a:with:");
+    assert_eq!(
+        Lang::ObjC.signature(method),
+        "- (void)a:(Num<sizeof(v->p)>)x with:(int)y"
+    );
+}
+
+/// In C++, Apple's macro makes a type and an enum without a name.
+#[test]
+fn options_as_apple_has_them_in_cpp() {
+    let kit = "\
+#pragma GCC system_header
+#define KIT_OPTIONS(_type, _name) _type _name; enum __attribute__((flag_enum)) : _name
+#define KIT_OLDER(_type, _name) _type _name; enum : _type
+";
+    let header = "\
+#import <Foundation/Foundation.h>
+#include <kit.h>
+/// The edges.
+typedef KIT_OPTIONS(NSUInteger, Edge) {
+  /// Above.
+  EdgeTop = 1 << 0,
+  EdgeLeft = 1 << 1
+};
+namespace n {
+/// Older ones.
+typedef KIT_OLDER(NSUInteger, Old) { OldOne };
+}
+enum { Loose };
+/// Takes some.
+void take(Edge edges);
+";
+    let files = [("a.h", header), ("sdk/kit.h", kit)];
+    let (_dir, _, found) = mixed("obj-cpp-options", &files);
+    assert_eq!(messages(&found), [""; 0]);
+    let items = found.items[0].members.iter().flat_map(Item::walk);
+    let paths: Vec<String> = items.map(|i| i.path.join("::")).collect();
+    let expected = [
+        "Edge",
+        "Edge::EdgeTop",
+        "Edge::EdgeLeft",
+        "n",
+        "n::Old",
+        "n::Old::OldOne",
+        "Loose",
+        "take",
+    ];
+    assert_eq!(paths, expected);
+    let edge = find(&found.items, "Edge");
+    assert_eq!(edge.kind, ItemKind::Enum);
+    assert_eq!(edge.docs.as_deref(), Some("The edges."));
+    assert_eq!(
+        Lang::Cpp.signature(edge),
+        "typedef KIT_OPTIONS(NSUInteger, Edge)"
+    );
+    let old = find(&found.items, "n::Old");
+    assert_eq!(old.docs.as_deref(), Some("Older ones."));
+    let top = find(&found.items, "Edge::EdgeTop");
+    assert_eq!(top.docs.as_deref(), Some("Above."));
+}
+
+#[tokio::test]
+async fn links_from_overloads() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface Shape : NSObject
+- (void)draw;
+@end
+@interface Shape (Area)
+@end
+/// See -[Shape draw].
+void f(int);
+/// See \\ref Shape(Area).
+void f(char);
+";
+    let (dir, settings, _) = mixed("obj-cpp-overloads", &[("a.h", header)]);
+    let page = format!("{ALL}```{{cpp:auto-function}} f\n```\n");
+    let out = build(&dir.0, settings, &[("a.md", &page)]).await;
+    let all = links(&out.documents[0].0.children);
+    for link in [
+        "-[Shape draw] -> #obj-c.Shape.draw",
+        "Shape(Area) -> #obj-c.Shape(Area)",
+    ] {
+        let count = all.iter().filter(|l| *l == link).count();
+        assert!(count > 0, "{link}: {all:#?}");
+    }
+}
+
+/// A class that a macro of a header that is not there exports.
+#[test]
+fn exported_classes_without_the_header() {
+    let header = "\
+#import <UIKit/UIKit.h>
+GEO_EXPORT int before();
+class GEO_EXPORT Shape { public: void draw(); };
+struct GEO_EXPORT Point { int x; };
+OTHER_EXTERN int count;
+";
+    let dir = Headers::new("obj-cpp-exports", &[("a.h", header)]);
+    let found = dir.extract(json!({"paths": ["a.h"], "extensions": {"h": "obj-cpp"}}));
+    for path in ["before", "Shape", "Shape::draw", "Point::x", "count"] {
+        find(&found.items, path);
+    }
+}
+
+/// A comment in a class names what is there before what is outside.
+#[test]
+fn comments_in_a_class_name_its_own() {
+    let header = "\
+#import <Foundation/Foundation.h>
+void draw(int);
+extern int size;
+extern int only;
+@interface Shape : NSObject
+/** \\fn draw
+ * Draws. */
+- (int)other;
+- (void)draw;
+@property int size;
+@end
+/** \\property size
+ * How large. */
+/** \\var only
+ * One. */
+";
+    let (_dir, _, found) = mixed("obj-cpp-in-class", &[("a.h", header)]);
+    assert_eq!(messages(&found), [""; 0]);
+    let docs = |part: usize, path: &str| find(&found.items[part..=part], path).docs.clone();
+    assert_eq!(docs(1, "Shape::draw").as_deref(), Some("Draws."));
+    assert_eq!(docs(0, "draw"), None);
+    assert_eq!(docs(1, "Shape::size").as_deref(), Some("How large."));
+    assert_eq!(docs(0, "size"), None);
+    assert_eq!(docs(0, "only").as_deref(), Some("One."));
+}
+
+/// Two of one name, of which one is empty in the end.
+#[test]
+fn headers_of_one_name() {
+    let extension = "#import \"../x/a.h\"\n@interface B ()\n- (void)more;\n@end\n";
+    let files = [
+        (
+            "x/a.h",
+            "#import <Foundation/Foundation.h>\nint f();\n@interface B : NSObject\n@end\n",
+        ),
+        ("y/a.h", extension),
+    ];
+    let (_dir, _, found) = mixed("obj-cpp-one-name", &files);
+    let file = |i: &Item| i.location.as_ref().unwrap().file.clone();
+    let files: Vec<String> = found.items.iter().map(file).collect();
+    assert_eq!(files, ["x/a.h", "x/a.h", "y/a.h"]);
+}
+
+#[test]
+fn hints_that_can_be_pasted() {
+    let class = "namespace n {}\n@interface A\n@end\n";
+    let dir = Headers::new("obj-cpp-hints", &[("a.h++", class), ("plain", class)]);
+    let found = dir.extract(json!({
+        "paths": ["a.h++", {"path": "plain", "language": "cpp"}],
+    }));
+    let problems = messages(&found);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].ends_with(": set the `language` of the entry in `paths` to `obj-cpp`"));
+    assert!(
+        problems[1].contains("`extensions = { \"h++\" = \"obj-cpp\" }`"),
+        "{problems:?}"
+    );
+}
+
+/// The standard that `.h` headers are read by is not that of C++.
+#[test]
+fn the_standard_of_c_is_not_that_of_obj_cpp() {
+    let dir = Headers::new("obj-cpp-std", &[("a.hh", "namespace n { int f(); }\n")]);
+    for (std, is_known) in [("-std=gnu11", true), ("-std=c++17", false)] {
+        let found = dir.extract(json!({
+            "paths": ["a.hh"],
+            "extensions": {"hh": "obj-cpp"},
+            "obj_c_args": [std],
+        }));
+        assert_eq!(messages(&found), [""; 0], "{std}: {is_known}");
+        find(&found.items, "n::f");
+    }
+}
+
+#[test]
+fn deprecated_templates() {
+    let header = "\
+template <class T> struct [[deprecated(\"Use b.\")]] a {};
+template <class T> struct [[deprecated]] b { [[deprecated(\"Own.\")]] int x; };
+template <class T> struct c { [[deprecated(\"Own.\")]] int x; };
+template <class T> [[deprecated(\"Not f.\")]] void f(T t);
+";
+    let (_dir, _, found) = mixed("obj-cpp-deprecated", &[("a.h", header)]);
+    let why = |path: &str| find(&found.items, path).deprecated.clone();
+    assert_eq!(why("a").as_deref(), Some("Use b."));
+    assert_eq!(why("b").as_deref(), Some(""));
+    assert_eq!(why("c"), None);
+    assert_eq!(why("c::x").as_deref(), Some("Own."));
+    assert_eq!(why("f").as_deref(), Some("Not f."));
+}

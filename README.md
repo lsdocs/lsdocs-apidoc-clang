@@ -99,11 +99,12 @@ extensions = { h = "obj-c", hh = "obj-cpp" }
   `cpp`. Place them with `cpp:auto-header` and `obj-c:auto-header`, or their own
   directives. It has a header item in each of the two domains, or in only one if there
   is nothing for the other.
-- It is read as C++20, with `args`, then `cpp_args`, then `obj_c_args`.
+- It is read as C++20, with `args`, then `cpp_args`, then `obj_c_args`, but for a
+  `-std` of C in those.
 - Types in signatures and names in comments lead to the items of either. If both have
   an item of the name, one of the domain the comment is in goes first.
 - `\class Shape` or `\fn Shape::draw` in a comment that is not above its item names
-  what has that name in full, in C++ first; `-[Shape draw]` names the method.
+  what is nearest to the comment, C++ first; `-[Shape draw]` names the method.
 - Only what is in `extern "C"` is also found by the roles of `c`.
 
 ## Groups

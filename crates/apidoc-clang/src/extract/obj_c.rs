@@ -335,6 +335,7 @@ fn refer(items: &mut [Item], methods: &Methods, categories: &HashSet<String>) {
                 };
             }
         }
+        refer(&mut item.overloads, methods, categories);
         refer(&mut item.members, methods, categories);
     }
 }
@@ -514,7 +515,15 @@ impl Walker<'_> {
         let on_some = platforms
             .iter()
             .find(|p| p.deprecated.is_some_and(|version| version.x < 100_000));
-        if on_some.is_none() && entity.get_availability() != Availability::Deprecated {
+        // clang does not say it of a class template.
+        let is_template = || {
+            let text = place(entity).and_then(|(start, _)| self.active.get(start..));
+            kind == EntityKind::ClassTemplate && text.is_some_and(obj_c::is_deprecated)
+        };
+        if on_some.is_none()
+            && entity.get_availability() != Availability::Deprecated
+            && !is_template()
+        {
             return None;
         }
         let message = on_some.and_then(|p| p.message.clone());
@@ -550,7 +559,7 @@ impl Walker<'_> {
             | EntityKind::VarDecl
             | EntityKind::FieldDecl
             | EntityKind::EnumConstantDecl => (Some(name), End::Comma),
-            EntityKind::FunctionDecl => (Some(start), End::Body),
+            EntityKind::FunctionDecl | EntityKind::ClassTemplate => (Some(start), End::Body),
             _ => (Some(start), End::Semicolon),
         };
         let after = from.and_then(|from| obj_c::why_deprecated(self.active.get(from..)?, end));
@@ -571,6 +580,31 @@ impl Walker<'_> {
             let from = lines.nth(LINES).map_or(0, |(at, _)| at);
             obj_c::why_deprecated(obj_c::unended(&before[from..]), End::Semicolon)
         })
+    }
+
+    /// The enums without a name among `children` that a macro declares
+    /// with a type, by where it is used, and that type. In C++ `NS_OPTIONS`
+    /// is `NSUInteger Edge; enum : Edge`.
+    pub(super) fn options<'tu>(&self, children: &[Entity<'tu>]) -> HashMap<u32, Entity<'tu>> {
+        let used = |kind| {
+            let of_kind = children.iter().filter(move |c| c.get_kind() == kind);
+            of_kind.filter_map(|c| {
+                let name = c.get_location()?;
+                let used = name.get_expansion_location();
+                let is_macros = used != name.get_spelling_location();
+                (is_macros && self.in_header(c)).then_some((used.offset, *c))
+            })
+        };
+        if !self.obj_c {
+            return HashMap::new();
+        }
+        let enums: HashSet<u32> = used(EntityKind::EnumDecl)
+            .filter(|(_, e)| super::anonymous_enum(e))
+            .map(|(at, _)| at)
+            .collect();
+        used(EntityKind::TypedefDecl)
+            .filter(|(at, _)| enums.contains(at))
+            .collect()
     }
 
     /// Puts `typedef` before the signature of an enum that a macro declares

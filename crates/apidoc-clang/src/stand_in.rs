@@ -22,7 +22,8 @@ const APPLES: [&str; 11] = [
 
 /// What it declares for the header `source`, first parsed as `tu`: what
 /// that lacks. Of macros it does not know, those named like Apple's stand
-/// for nothing, and those named like one that exports for `extern`.
+/// for nothing, and those named like one that exports for `extern`, or for
+/// nothing if a type has it too.
 pub(crate) fn text(tu: &TranslationUnit, source: &str) -> String {
     let children = tu.get_entity().get_children();
     let of_kind = |kind| {
@@ -52,7 +53,9 @@ pub(crate) fn text(tu: &TranslationUnit, source: &str) -> String {
         .lines()
         .filter(|l| l.trim_start().starts_with('#'))
         .collect();
-    for (name, has_arguments) in obj_c::macros(&obj_c::active(source, &[])) {
+    let active = obj_c::active(source, &[]);
+    let of_types = obj_c::after_type_words(&active);
+    for (name, has_arguments) in obj_c::macros(&active) {
         let exports = name.ends_with("_EXTERN") || name.ends_with("_EXPORT");
         let is_apples = APPLES.iter().any(|start| name.starts_with(start));
         if !(exports || is_apples)
@@ -62,7 +65,8 @@ pub(crate) fn text(tu: &TranslationUnit, source: &str) -> String {
             continue;
         }
         let arguments = if has_arguments { "(...)" } else { "" };
-        let value = if exports { " extern" } else { "" };
+        let is_extern = exports && !of_types.contains(name);
+        let value = if is_extern { " extern" } else { "" };
         out.push_str(&format!("#define {name}{arguments}{value}\n"));
     }
     out

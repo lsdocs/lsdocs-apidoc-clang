@@ -3,6 +3,7 @@
 //! grammar, and types are as written, whether clang knows them or not.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use clang::Entity;
 use lsdocs_apidoc::{Param, ParamKind, Signature, Visibility};
@@ -65,13 +66,18 @@ impl<'a> Iterator for Words<'a> {
         let first = rest.chars().next()?;
         let of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
         let length = if of_name(first) {
-            rest.find(|c| !of_name(c)).unwrap_or(rest.len())
+            // `1'000`.
+            let of_number = |c| c == '\'' && first.is_ascii_digit();
+            let end = rest.find(|c| !of_name(c) && !of_number(c));
+            end.unwrap_or(rest.len())
         } else if rest.starts_with("...") {
             3
-        } else if first == '"' {
+        } else if rest.starts_with("->") {
+            2
+        } else if matches!(first, '"' | '\'') {
             let mut escaped = false;
             let end = rest.char_indices().skip(1).find(|&(_, c)| {
-                let ends = c == '"' && !escaped;
+                let ends = c == first && !escaped;
                 escaped = c == '\\' && !escaped;
                 ends
             });
@@ -671,6 +677,36 @@ pub(crate) fn macros(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+/// The names in `text` that are where a macro that exports a type is:
+/// `class GEO_EXPORT Shape`.
+pub(crate) fn after_type_words(text: &str) -> HashSet<&str> {
+    let mut before = "";
+    let mut out = HashSet::new();
+    for word in (Words { text, at: 0 }) {
+        if matches!(before, "class" | "struct" | "union" | "enum") {
+            out.insert(word.text);
+        }
+        before = word.text;
+    }
+    out
+}
+
+/// Whether an attribute deprecates the declaration `text` starts with,
+/// before its body.
+pub(crate) fn is_deprecated(text: &str) -> bool {
+    let mut depth = 0usize;
+    for word in (Words { text, at: 0 }) {
+        match word.text {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "{" | ";" if depth == 0 => break,
+            "deprecated" | "__deprecated__" if depth > 1 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The item a hand-written declaration declares, its name and signature.
 pub(crate) fn declared(text: &str) -> Option<(String, Signature)> {
     let declared = read(text, None)?;
@@ -683,8 +719,9 @@ pub(crate) fn declared(text: &str) -> Option<(String, Signature)> {
 }
 
 /// Leaves out the macros and attributes after the name in `signature`, of
-/// the C declaration of `name`: `void f(void) NS_SWIFT_NAME(g())`.
-pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
+/// the C or C++ declaration of `name`: `void f(void) NS_SWIFT_NAME(g())`.
+/// What a type (`is_type`) has after a `:` is its own.
+pub(crate) fn without_macros(signature: &mut Signature, name: &str, is_type: bool) {
     let Some(text) = &mut signature.text else {
         return;
     };
@@ -692,7 +729,18 @@ pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
         words: Words { text, at: 0 },
         taken: Vec::new(),
     };
-    while reader.take().is_some_and(|w| w.text != name) {}
+    // `operator==` is of several words.
+    let words = |text| Words { text, at: 0 }.map(|w| w.text);
+    while reader.peek(0).is_some() {
+        let mut next = reader.words.clone().map(|w| w.text);
+        if words(name).all(|word| next.next() == Some(word)) {
+            for _ in words(name) {
+                reader.take();
+            }
+            break;
+        }
+        reader.take();
+    }
     // From where to where, last first.
     let mut out: Vec<(usize, usize)> = Vec::new();
     while let Some(next) = reader.peek(0) {
@@ -701,7 +749,8 @@ pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
             // Its value may be one, the size of a field, the type of an enum.
             "=" => break,
             // What follows are a type and a condition.
-            "-" | "requires" => break,
+            "->" | "requires" => break,
+            ":" if is_type => break,
             ":" => {
                 reader.take();
                 reader.take();
