@@ -4,6 +4,7 @@
 
 mod elsewhere;
 mod obj_c;
+mod obj_cpp;
 mod signature_links;
 mod templates;
 

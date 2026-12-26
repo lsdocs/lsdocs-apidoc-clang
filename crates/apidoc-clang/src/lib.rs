@@ -38,7 +38,8 @@
 //!   directory is no include directory of its own.
 //! - **A header's language** is the one its extension maps to: `.h` is
 //!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++. None is
-//!   Objective-C (`obj-c`) unless a setting says so.
+//!   Objective-C (`obj-c`) or Objective-C++ (`obj-cpp`) unless a setting
+//!   says so.
 //!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
 //!   project whose headers are `.h`); a `paths` entry's `language` wins
 //!   over it. In a directory, only files whose extension is mapped are
@@ -51,7 +52,9 @@
 //!   Each header is parsed once, in its language (`-x c
 //!   -std=c17`, `-x c++ -std=c++20` or `-x objective-c`, then `args`, then
 //!   `c_args`, `cpp_args` or `obj_c_args`), and its items are that
-//!   language's domain's.
+//!   language's domain's. An Objective-C++ one is parsed once too (`-x
+//!   objective-c++ -std=c++20`, then `args`, `cpp_args` and `obj_c_args`):
+//!   its classes, protocols and categories are `obj-c`'s, all else `cpp`'s.
 //! - **Names** carry no header: C has one global namespace and C++
 //!   qualifies names by namespaces and classes only, so `add` declared in
 //!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
@@ -199,7 +202,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "3".to_owned()
+        "4".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {

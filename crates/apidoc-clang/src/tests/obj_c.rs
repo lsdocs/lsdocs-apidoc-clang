@@ -6,7 +6,7 @@ use super::*;
 const OBJ_C: &str = "obj-c";
 
 /// What the framework says of the headers, joined.
-fn messages(found: &Extracted) -> Vec<&str> {
+pub(super) fn messages(found: &Extracted) -> Vec<&str> {
     found
         .diagnostics
         .iter()
@@ -41,7 +41,10 @@ fn obj_c_headers_by_settings() {
         let error = Clang
             .extract(&options, &dir.0, &Run::detached())
             .unwrap_err();
-        assert!(error.contains("`c`, `cpp` or `obj-c`"), "{error}");
+        assert!(
+            error.contains("`c`, `cpp`, `obj-c` or `obj-cpp`"),
+            "{error}"
+        );
         assert!(error.contains("not `objc`"), "{error}");
     }
 }
@@ -181,13 +184,18 @@ void ShapeDraw(Shape *shape, Side side);
 /// The headers `files`, found by `obj_c_args` where they include
 /// Foundation, and what is extracted of `a.h`.
 fn read(name: &str, files: &[(&str, &str)]) -> (Headers, Extracted) {
-    let system = [("sdk/Foundation/Foundation.h", FOUNDATION)];
-    let dir = Headers::new(name, &[files, &system].concat());
+    let dir = read_with(name, files);
     let found = dir.extract(settings(&dir));
     (dir, found)
 }
 
-fn settings(dir: &Headers) -> Value {
+/// The headers `files`, with Foundation.
+pub(super) fn read_with(name: &str, files: &[(&str, &str)]) -> Headers {
+    let system = [("sdk/Foundation/Foundation.h", FOUNDATION)];
+    Headers::new(name, &[files, &system].concat())
+}
+
+pub(super) fn settings(dir: &Headers) -> Value {
     json!({
         "paths": ["a.h"],
         "extensions": {"h": "obj-c"},
@@ -550,11 +558,11 @@ const NAMES: &str = "\
 void ShapeDraw(Shape *shape);
 ";
 
-const ALL: &str = "```{obj-c:auto-header} a.h\n```\n\n";
+pub(super) const ALL: &str = "```{obj-c:auto-header} a.h\n```\n\n";
 
 /// The links of the last paragraph of `out`'s first page, and what is wrong
 /// with the page.
-fn last_links(out: &TestRun) -> (Vec<String>, Vec<String>) {
+pub(super) fn last_links(out: &TestRun) -> (Vec<String>, Vec<String>) {
     let (document, own) = (&out.documents[0].0, &out.documents[0].1);
     let last = document.children.last().unwrap();
     let mut texts: Vec<String> = own.iter().map(|d| d.message.clone()).collect();
@@ -999,7 +1007,7 @@ async fn sample_pages() {
     let settings = |split: &str| {
         json!({
             "paths": ["include-obj-c"],
-            "extensions": {"h": "obj-c"},
+            "extensions": {"h": "obj-c", "hh": "obj-cpp"},
             "pages": {"root": "api", "split": split},
             "auto_directive_defaults": {"with-summary": true},
         })
@@ -1031,6 +1039,14 @@ async fn sample_pages() {
     assert!(category.contains("Use the distance itself."), "{category}");
     let protocol = plain_text(&page("api/obj-c/Turtle.h/TurtleDelegate.md").children);
     assert!(protocol.contains("didMoveBy:"), "{protocol}");
+    // C++ and Objective-C lead to each other.
+    let trail = links(&page("api/obj-c/TurtleTrail.hh/TurtleTrail.md").children);
+    let to_point = |l: &String| l.starts_with("Point -> ") && l.contains("cpp.turtles");
+    assert!(trail.iter().any(to_point), "{trail:#?}");
+    let sources: Vec<&str> = out.documents.iter().map(|(d, _)| &*d.source).collect();
+    let all = out.documents.iter().flat_map(|(d, _)| links(&d.children));
+    let to_method = |l: String| l.starts_with("-[TurtleTrail add:] -> ");
+    assert!(all.into_iter().any(to_method), "{sources:?}");
     let problems: Vec<&str> = out
         .documents
         .iter()
@@ -1332,7 +1348,7 @@ int f(void) DEPRECATED;
 }
 
 /// Each item in the first header of `found`, with its path.
-fn paths(item: &Item) -> Vec<String> {
+pub(super) fn paths(item: &Item) -> Vec<String> {
     let items = item.members.iter().flat_map(Item::walk);
     items
         .map(|i| {
