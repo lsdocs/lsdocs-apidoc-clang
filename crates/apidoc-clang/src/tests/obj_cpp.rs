@@ -646,3 +646,33 @@ namespace geo { struct Point {}; void draw(); }
     assert_eq!(open, [""; 0]);
     assert_eq!(links(std::slice::from_ref(last)).len(), 15);
 }
+
+/// Nor does a name that says it is a method find a C++ one.
+#[tokio::test]
+async fn methods_are_of_their_language() {
+    let header = "\
+#import <objc/NSObject.h>
+namespace geo { struct Shape { void only(); }; }
+struct Ball { void roll(); };
+/** S. */
+@interface Shape
+@property int side;
++ (void)only;
+@end
+";
+    let dir = Headers::new("methods-across", &[("a.hh", header)]);
+    let settings = json!({"paths": ["a.hh"], "extensions": {"hh": "obj-cpp"}});
+    let page = "```{cpp:auto-header} a.hh\n```\n\n```{obj-c:auto-header} a.hh\n```\n\n\
+        ```{cpp:auto-namespace} geo\n```\n\n{obj-c:meth}`-[Shape only]` \
+        {obj-c:meth}`-[Ball roll]` {obj-c:meth}`-[Shape side]`\n";
+    let run = build(&dir.0, settings, &[("a.md", page)]).await;
+    let last = run.documents[0].0.children.last().unwrap();
+    assert_eq!(links(std::slice::from_ref(last)), [""; 0]);
+    let missing: Vec<&str> = run.documents[0]
+        .1
+        .iter()
+        .filter(|d| d.code.as_deref() == Some("missing-reference"))
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(missing, ["no target for `obj-c:meth` `-[Shape only]`"]);
+}

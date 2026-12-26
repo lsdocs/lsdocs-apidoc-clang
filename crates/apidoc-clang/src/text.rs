@@ -239,17 +239,83 @@ fn is_letter(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether the word `requires` after `before`, what a declaration has till
-/// then, starts an expression, whose braces are not those of a body, and not
-/// the condition of the declaration.
-fn is_expression(before: &str) -> bool {
-    let words = ["requires", "and", "or", "not"];
-    let signs = ["&&", "||", "!", "="];
-    let is_word = |word: &str| {
-        let start = before.strip_suffix(word);
-        start.is_some_and(|s| !s.ends_with(is_letter))
-    };
-    signs.iter().any(|sign| before.ends_with(sign)) || words.iter().any(|word| is_word(word))
+/// Tells the braces of requires-expressions from that of a body, in the words
+/// and signs of a declaration.
+#[derive(Default)]
+struct Requires {
+    /// Whether what is read is of a condition or of a value, which may have
+    /// such expressions.
+    is_open: bool,
+    /// Whether only `&&` or `||` goes on with it: another word is of the
+    /// declaration.
+    is_whole: bool,
+    /// In brackets, in angle brackets of the condition, and in the braces of
+    /// an expression.
+    brackets: usize,
+    angles: usize,
+    braces: usize,
+    /// After the `requires` of an expression.
+    is_expression: bool,
+    last: String,
+}
+
+impl Requires {
+    /// Reads `word`, and says whether it is in the braces of an expression,
+    /// or is one of them.
+    fn read(&mut self, word: &str) -> bool {
+        if self.braces > 0 {
+            match word {
+                "{" => self.braces += 1,
+                "}" => self.braces -= 1,
+                _ => {}
+            }
+            self.is_whole = true;
+            return true;
+        }
+        match word {
+            "(" | "[" => self.brackets += 1,
+            ")" | "]" => {
+                self.brackets = self.brackets.saturating_sub(1);
+                self.is_whole = true;
+            }
+            _ if self.brackets > 0 => {}
+            "{" if self.is_expression || self.is_open && self.angles > 0 => {
+                self.is_expression = false;
+                self.braces = 1;
+                return true;
+            }
+            "requires" => {
+                let goes_on = self.is_open && (self.angles > 0 || !self.is_whole);
+                self.is_expression = goes_on || matches!(self.last.as_str(), "<" | ",");
+                if !self.is_expression {
+                    self.angles = 0;
+                }
+                self.is_open = true;
+                self.is_whole = false;
+            }
+            // Not of `operator=`.
+            "=" if self.last != "operator" && self.last.ends_with(|c| is_letter(c) || c == '>') => {
+                self.is_open = true;
+                self.is_whole = false;
+                self.angles = 0;
+            }
+            "<" => self.angles += 1,
+            ">" | ">>" => {
+                self.angles = self.angles.saturating_sub(word.len());
+                self.is_whole = true;
+            }
+            _ if self.angles > 0 => {}
+            "&&" | "||" | "!" | "::" | "and" | "or" | "not" => self.is_whole = false,
+            "template" | "typename" if !self.is_whole => {}
+            _ if word.starts_with(is_letter) => {
+                self.is_open &= !self.is_whole;
+                self.is_whole = true;
+            }
+            _ => {}
+        }
+        word.clone_into(&mut self.last);
+        false
+    }
 }
 
 /// [`end_of_head`], and whether a line before it may start another
@@ -262,11 +328,7 @@ fn read_head(text: &str) -> (usize, bool) {
     let mut at = 0;
     let mut depth = 0usize;
     let mut may_be_two = false;
-    // Without comments, for what is before a word.
-    let mut last = String::new();
-    // Before and in the braces of a requires-expression.
-    let mut is_condition = false;
-    let mut braces = 0usize;
+    let mut requires = Requires::default();
     while let Some(c) = text[at..].chars().next() {
         let (before, rest) = text.split_at(at);
         // `1'000`.
@@ -282,26 +344,19 @@ fn read_head(text: &str) -> (usize, bool) {
             at += skipped;
             continue;
         }
-        let word = rest.strip_prefix("requires").filter(|_| depth == 0);
-        if word.is_some_and(|after| !after.starts_with(is_letter)) && !last.ends_with(is_letter) {
-            is_condition |= is_expression(last.trim_end());
+        let letters = rest.find(|c| !is_letter(c)).unwrap_or(rest.len());
+        let sign = ["&&", "||", "::", "->"]
+            .iter()
+            .find(|sign| rest.starts_with(**sign));
+        let length = match sign {
+            Some(sign) => sign.len(),
+            None => letters.max(c.len_utf8()),
+        };
+        if !c.is_whitespace() && requires.read(&rest[..length]) {
+            at += length;
+            continue;
         }
         match c {
-            '{' if braces > 0 || depth == 0 && is_condition => {
-                braces += 1;
-                is_condition = false;
-                depth += usize::from(braces == 1);
-                last.push(c);
-                at += 1;
-                continue;
-            }
-            '}' if braces > 0 => {
-                braces -= 1;
-                depth = depth.saturating_sub(usize::from(braces == 0));
-                last.push(c);
-                at += 1;
-                continue;
-            }
             ';' | '{' if depth == 0 => return (at, may_be_two),
             '}' if depth == 0 => return (before.trim_end().len(), may_be_two),
             _ => {}
@@ -317,8 +372,7 @@ fn read_head(text: &str) -> (usize, bool) {
             ')' | ']' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        last.push(c);
-        at += c.len_utf8();
+        at += length;
     }
     (text.len(), may_be_two)
 }
@@ -405,11 +459,9 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut depth = 0usize;
     let mut params_seen = false;
-    // Before and in the braces of a requires-expression that is a condition,
-    // and not a value.
-    let mut is_condition = false;
+    let mut requires = Requires::default();
+    // After the `=` of a variable or concept, whose braces are not shown.
     let mut is_value = false;
-    let mut braces = 0usize;
     let mut last_end: Option<u32> = None;
     let mut i = 0;
     while i < tokens.len() {
@@ -423,27 +475,20 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             continue;
         }
         let text = token.get_spelling();
+        is_value |= text == "="
+            && depth == 0
+            && stop == Stop::Whole
+            && (pieces.first().is_none_or(|p| p.text != "template")
+                || end_of_template_head(&pieces).is_some());
+        let is_in_requires = !is_value && requires.read(&text);
         match text.as_str() {
+            _ if is_in_requires => {}
             "(" | "[" => depth += 1,
             ")" | "]" => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 && text == ")" {
                     params_seen = true;
                 }
-            }
-            "requires" if depth == 0 && !is_value => {
-                let before = pieces.last().map_or("", |piece| piece.text.as_str());
-                is_condition |= is_expression(before);
-            }
-            "=" if depth == 0 => is_value = stop == Stop::Whole,
-            "{" if braces > 0 || depth == 0 && is_condition => {
-                braces += 1;
-                is_condition = false;
-                depth += usize::from(braces == 1);
-            }
-            "}" if braces > 0 => {
-                braces -= 1;
-                depth = depth.saturating_sub(usize::from(braces == 0));
             }
             "{" if depth == 0 => {
                 if stop != Stop::Whole {
@@ -490,30 +535,34 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     if pieces.is_empty() {
         return None;
     }
-    // A template head ends at the `>` closing its `<`; one in brackets
-    // compares.
-    let mut head_end = None;
-    if pieces[0].text == "template" {
-        let mut angles = 0i32;
-        let mut brackets = 0i32;
-        for (j, piece) in pieces.iter().enumerate().skip(1) {
-            match piece.text.as_str() {
-                "(" | "[" | "{" => brackets += 1,
-                ")" | "]" | "}" => brackets -= 1,
-                _ if brackets > 0 => {}
-                "<" => angles += 1,
-                ">" => angles -= 1,
-                ">>" => angles -= 2,
-                _ => {}
-            }
-            if angles <= 0 && j > 1 {
-                head_end = Some(j);
-                break;
-            }
-        }
-    }
+    let head_end = end_of_template_head(&pieces);
     let end = last_end.unwrap_or_default();
     Some(laid_out(entity, &pieces, head_end, end, wrap))
+}
+
+/// The piece at which the template head ends that `pieces` start with, if
+/// they do: the `>` closing its `<`. One in brackets compares.
+fn end_of_template_head(pieces: &[Piece]) -> Option<usize> {
+    if pieces.first()?.text != "template" {
+        return None;
+    }
+    let mut angles = 0i32;
+    let mut brackets = 0i32;
+    for (j, piece) in pieces.iter().enumerate().skip(1) {
+        match piece.text.as_str() {
+            "(" | "[" | "{" => brackets += 1,
+            ")" | "]" | "}" => brackets -= 1,
+            _ if brackets > 0 => {}
+            "<" => angles += 1,
+            ">" => angles -= 1,
+            ">>" => angles -= 2,
+            _ => {}
+        }
+        if angles <= 0 && j > 1 {
+            return Some(j);
+        }
+    }
+    None
 }
 
 /// The signature of `entity` made of `pieces`, which end at `end` in the
