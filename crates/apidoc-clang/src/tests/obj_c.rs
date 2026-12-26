@@ -1677,7 +1677,7 @@ typedef NS_ENUM(NSInteger, Side) {
 struct S { int x __attribute__((deprecated(\"Inner.\"))); } __attribute__((deprecated));
 int i(void) __attribute__((deprecated(\"Use j.\")));
 int j(void);
-[[deprecated(\"Old.\")]] int k(void);
+__attribute__((deprecated(\"Old.\"))) int k(void);
 static inline int l(void) __attribute__((deprecated)) { return 1; }
 int m(void) __attribute__((deprecated(\"Not l.\")));
 ";
@@ -1745,4 +1745,231 @@ typedef NS_ENUM(NSInteger, Side) {
             "SideA: Use SideB.",
         ]
     );
+}
+
+/// A reason is that of its own declaration only.
+#[test]
+fn reasons_of_others() {
+    let older = "  /// More.\n".repeat(25);
+    let header = format!(
+        "\
+#import <UIKit/UIKit.h>
+#define MYKIT_DEPRECATED(m) __attribute__((deprecated(m)))
+MYKIT_DEPRECATED(\"Class.\")
+@interface A : NSObject
+- (void)first DEPRECATED_ATTRIBUTE;
+- (void)second __deprecated_msg(\"Third, now.\");
+@property int third __deprecated;
+@property int q DEPRECATED_ATTRIBUTE, r MYKIT_DEPRECATED(\"r only\");
+@property (copy) NSDictionary<NSString *, NSString *> *map MYKIT_DEPRECATED(\"Map.\");
+- (void)later API_DEPRECATED(\"m\", macos(10.1, API_TO_BE_DEPRECATED));
+@end
+MYKIT_DEPRECATED(\"Protocol.\") @protocol P
+@property int own NS_DEPRECATED_IOS(2_0, 9_0);
+@end
+typedef NS_ENUM(NSInteger, Side) {{
+{older}  Old MYKIT_DEPRECATED(\"Use V1.\"), Older NS_ENUM_DEPRECATED_IOS(2_0, 9_0)
+}};
+int f(void) __deprecated_msg(\"f\");
+int a DEPRECATED_ATTRIBUTE, b MYKIT_DEPRECATED(\"b\"), c DEPRECATED_ATTRIBUTE;
+"
+    );
+    let dir = Headers::new("obj-c-reasons", &[("a.h", &header)]);
+    let found = dir.extract(json!({"paths": ["a.h"], "extensions": {"h": "obj-c"}}));
+    assert_eq!(
+        deprecated(&found),
+        [
+            "A: Class.",
+            "first: ",
+            "second: Third, now.",
+            "third: ",
+            "q: ",
+            "r: r only",
+            "map: Map.",
+            "P: Protocol.",
+            "own: ",
+            "Old: Use V1.",
+            "Older: ",
+            "f: f",
+            "a: ",
+            "b: b",
+            "c: ",
+        ]
+    );
+    assert_eq!(signature(&found.items, "f"), "int f(void)");
+}
+
+/// What a class is a type argument of is not its base.
+#[test]
+fn type_arguments_are_no_bases() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@protocol Arg
+/// Of the argument.
+- (void)same;
+@end
+@protocol Real
+/// Of a base.
+- (void)real;
+@end
+@interface Foo : NSObject
+/// Of Foo.
+- (void)same;
+@end
+@interface Box<T : id<Arg>> : NSObject
+@end
+@interface Foos : Box<Foo *>
+- (void)same;
+@end
+@interface Args : Box<id<Arg>> <Real>
+- (void)same;
+- (void)real;
+@end
+@interface Foo (More) <Real>
+- (void)real;
+@end
+@interface Root<T : id<Arg>> : NSObject <Real>
+- (void)same;
+- (void)real;
+@end
+";
+    let (_dir, found) = read("obj-c-arguments", &[("a.h", header)]);
+    let docs = |name: &str| find(&found.items, name).docs.clone();
+    for class in ["Foos", "Args", "Root"] {
+        assert_eq!(docs(&format!("{class}::same")), None, "{class}");
+    }
+    for class in ["Args", "Foo", "Root"] {
+        let real = docs(&format!("{class}::real"));
+        assert_eq!(real.as_deref(), Some("Of a base."), "{class}");
+    }
+    assert_eq!(find(&found.items, "Args").bases, ["Box", "Real"]);
+    assert_eq!(find(&found.items, "Foos").bases, ["Box"]);
+}
+
+/// Categories of one name are one, and what is declared again is not
+/// lost if only that has a comment.
+#[tokio::test]
+async fn parts_in_several_headers() {
+    let first = "\
+#import <Foundation/Foundation.h>
+@interface Shape : NSObject
+- (void)draw;
+- (void)erase;
+@end
+@interface Shape (Area)
+- (int)area;
+@end
+";
+    let second = "\
+#import \"a.h\"
+/// \\addtogroup io
+/// @{
+
+/// Sizes.
+@interface Shape (Area)
+/// Again.
+- (int)area;
+- (int)other;
+/// Draws it.
+- (void)draw;
+@end
+@interface Shape ()
+- (void)grouped;
+/// Erases it.
+- (void)erase;
+@end
+/// @}
+";
+    let (dir, _) = read("obj-c-parts", &[("a.h", first), ("b.h", second)]);
+    let mut settings = settings(&dir);
+    settings["paths"] = json!(["a.h", "b.h"]);
+    let found = dir.extract(settings.clone());
+    assert_eq!(messages(&found), [""; 0]);
+    assert_eq!(
+        paths(&found.items[0]),
+        [
+            "class Shape",
+            "method Shape.draw",
+            "method Shape.erase",
+            "method Shape.grouped",
+            "category Shape(Area)",
+            "method Shape.area",
+            "method Shape.other",
+        ]
+    );
+    let docs = |name: &str| find(&found.items, name).docs.clone().unwrap_or_default();
+    assert_eq!(docs("Shape(Area)"), "Sizes.");
+    let groups = |name: &str| find(&found.items, name).groups.clone();
+    assert_eq!(groups("Shape::grouped"), ["io"]);
+    assert_eq!(groups("Shape::other"), ["io"]);
+    assert_eq!(docs("Shape::area"), "Again.");
+    assert_eq!(docs("Shape::draw"), "Draws it.");
+    assert_eq!(docs("Shape::erase"), "Erases it.");
+    let text = "# A\n\n```{obj-c:auto-group} io\n```\n";
+    let out = build(&dir.0, settings, &[("a.md", text)]).await;
+    // Which has their signatures, without a comment.
+    let targets = targets(&out);
+    for item in [
+        "obj-c method Shape.grouped ->",
+        "obj-c method Shape.other ->",
+    ] {
+        assert!(targets.iter().any(|t| t.starts_with(item)), "{targets:?}");
+    }
+}
+
+#[test]
+fn category_comments_with_spaces() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/** \\category Shape (Area)
+ * Above. */
+@interface NSObject (Area)
+@end
+/** \\category NSObject (Area)
+ * Its own. */
+@interface NSObject (Color)
+@end
+/** \\category NSObject( Late )
+ * Late. */
+int x;
+@interface NSObject (Late)
+@end
+/** @category NSObject (Same)
+ * Same. */
+@interface NSObject (Same)
+@end
+";
+    let (_dir, found) = read("obj-c-category-spaces", &[("a.h", header)]);
+    let problems = messages(&found);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("no `Shape(Area)` here"),
+        "{problems:?}"
+    );
+    let docs = |name: &str| find(&found.items, name).docs.clone().unwrap_or_default();
+    assert_eq!(docs("NSObject(Area)"), "Its own.");
+    assert_eq!(docs("NSObject(Late)"), "Late.");
+    assert_eq!(docs("NSObject(Same)"), "Same.");
+}
+
+#[test]
+fn header_doc_in_one_line() {
+    let header = "\
+/*! @abstract Short. @discussion Long é text, `@discussion`. */
+void f(void);
+/// What @discussion means.
+void g(void);
+";
+    let (_dir, found) = read("obj-c-header-doc-line", &[("a.h", header)]);
+    let f = find(&found.items, "f");
+    let docs = f.docs.as_deref().unwrap();
+    let (short, long) = docs.split_once('\n').unwrap();
+    assert!(short.starts_with("@brief ") && short.trim_end().ends_with("Short."));
+    assert!(long.starts_with("@details ") && long.ends_with("text, `@discussion`."));
+    let at = docs.find("text").unwrap();
+    let span = f.docs_map.iter().find(|s| s.text[1] as usize > at).unwrap();
+    let source = span.source[0] as usize + at - span.text[0] as usize;
+    assert!(header[source..].starts_with("text"));
+    let g = find(&found.items, "g").docs.clone().unwrap();
+    assert_eq!(g, "What @discussion means.");
 }

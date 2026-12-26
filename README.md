@@ -70,13 +70,15 @@ the same one, in roles, directives, settings and comments:
   `obj-c:protocol` leads to the protocol.
 - Methods that a macro of the project's own declares are not documented.
 - A category is an item of its own, `Shape(Area)`, that its class lists. Its methods
-  are named as the class's: `Shape.area`. One the class declares too is only there.
+  are named as the class's: `Shape.area`. One the class or an earlier category
+  declares too is only there. Categories of one name are one.
 - The members of a class extension (`@interface Shape ()`) are the class's. If the
   class is not documented, neither are they.
 - A method or property without a comment has that of the same one in a class its
-  class is based on, or else in a protocol.
+  class is based on, or else in a protocol. Those of categories are not looked at.
 - What an attribute or a macro such as `API_DEPRECATED("Use b.", ...)` deprecates is
-  marked so, with the reason.
+  marked so, with the reason if it is written there: not if a macro of the
+  project's own holds it.
 - `@abstract` and `@discussion` are read as `@brief` and `@details`.
 
 Apple's headers need not be there. Without them the plugin puts in a small stand-in

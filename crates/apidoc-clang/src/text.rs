@@ -1169,6 +1169,16 @@ pub(crate) fn header_doc(text: &str) -> Cow<'_, str> {
         if let Some((name, read)) = COMMANDS.iter().find(|(c, _)| Some(*c) == name) {
             let from = at + line.len() - content.len() + 1;
             out.to_mut().replace_range(from..from + name.len(), read);
+            // `@abstract Short. @discussion Long`: a line of its own.
+            let rest = &content[1..];
+            let next = find_command(rest, "discussion")
+                .filter(|&to| *name == "abstract" && rest[..to].matches('`').count() % 2 == 0);
+            if let Some(to) = next {
+                let from = from + to;
+                let read = format!("\n{}details  ", &rest[to..=to]);
+                out.to_mut()
+                    .replace_range(from..from + "@discussion".len(), &read);
+            }
         }
         at += line.len() + 1;
     }

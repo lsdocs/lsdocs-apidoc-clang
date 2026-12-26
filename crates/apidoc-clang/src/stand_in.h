@@ -54,6 +54,11 @@
 #define NS_ENUM_DEPRECATED_MAC(...) __attribute__((deprecated))
 #define NS_EXTENSION_UNAVAILABLE(...)
 #define NS_EXTENSION_UNAVAILABLE_IOS(...)
+#define __deprecated __attribute__((deprecated))
+#define __deprecated_msg(_message) __attribute__((deprecated(_message)))
+#define __deprecated_enum_msg(_message) __attribute__((deprecated(_message)))
+#define __unavailable __attribute__((unavailable))
+#define __unused __attribute__((unused))
 #define DEPRECATED_ATTRIBUTE __attribute__((deprecated))
 #define DEPRECATED_MSG_ATTRIBUTE(_message) __attribute__((deprecated(_message)))
 

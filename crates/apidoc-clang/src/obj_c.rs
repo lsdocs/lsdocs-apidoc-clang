@@ -410,17 +410,57 @@ pub(crate) fn category(name: &str) -> Option<(&str, &str)> {
 }
 
 /// The end of `text` that no declaration in it is: what is after its last
-/// `;`, `}` or `@end`.
+/// `;`, `,`, brace or `@end`.
 pub(crate) fn unended(text: &str) -> &str {
     let mut from = 0;
+    let mut depth = 0usize;
     let mut before = "";
     for word in (Words { text, at: 0 }) {
-        if matches!(word.text, ";" | "}") || before == "@" && word.text == "end" {
-            from = word.end();
+        match word.text {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "," if depth > 0 => {}
+            ";" | "," | "{" | "}" => {
+                from = word.end();
+                depth = 0;
+            }
+            "end" if before == "@" => from = word.end(),
+            _ => {}
         }
         before = word.text;
     }
     &text[from..]
+}
+
+/// Where the protocols are named, in the class, category or protocol `text`
+/// starts with, that it takes from: not in the arguments of its superclass
+/// (`Box<id<P>>`).
+pub(crate) fn protocols(text: &str) -> Vec<usize> {
+    let words = read(text, None).map(|d| d.words).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    // From the end, up to where the last brackets are opened.
+    for word in words.iter().rev() {
+        match word.text {
+            ">" => depth += 1,
+            "<" => depth = depth.saturating_sub(1),
+            _ if depth == 1 && word.is_name() => out.push(word.at),
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// What the source says of why something is deprecated.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+    /// Text, as Markdown.
+    Given(String),
+    /// It is not deprecated yet (`API_TO_BE_DEPRECATED`).
+    NotYet,
 }
 
 /// Where a declaration ends that may be deprecated.
@@ -437,7 +477,7 @@ pub(crate) enum End {
 /// The reason in the attribute or macro that deprecates the declaration
 /// `text` starts with, as Markdown: `Use b.` of
 /// `API_DEPRECATED("Use b.", ios(2.0, 9.0))`.
-pub(crate) fn why_deprecated(text: &str, end: End) -> Option<String> {
+pub(crate) fn why_deprecated(text: &str, end: End) -> Option<Reason> {
     let mut reader = Reader {
         words: Words { text, at: 0 },
         taken: Vec::new(),
@@ -459,13 +499,16 @@ pub(crate) fn why_deprecated(text: &str, end: End) -> Option<String> {
                     }
                 }
             }
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth = depth.saturating_sub(1),
+            "(" | "[" | "<" => depth += 1,
+            ")" | "]" | ">" => depth = depth.saturating_sub(1),
             "}" => break,
             name if name.to_lowercase().contains("deprecated") && reader.is_next("(") => {
                 let from = reader.taken.len();
                 reader.take_group("(");
                 let given = reader.taken[from..].iter().map(|w| w.text);
+                if given.clone().any(|w| w == "API_TO_BE_DEPRECATED") {
+                    return Some(Reason::NotYet);
+                }
                 let strings = given
                     .skip_while(|w| !w.starts_with('"'))
                     .map_while(|w| w.strip_prefix('"')?.strip_suffix('"'));
@@ -473,10 +516,10 @@ pub(crate) fn why_deprecated(text: &str, end: End) -> Option<String> {
                 if reason.is_empty() {
                     continue;
                 }
-                return Some(match name.ends_with("REPLACEMENT") {
+                return Some(Reason::Given(match name.ends_with("REPLACEMENT") {
                     true => format!("Use `{reason}`."),
                     false => reason,
-                });
+                }));
             }
             _ => {}
         }
@@ -667,7 +710,8 @@ pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
             text => {
                 reader.take();
                 let is_upper = text.len() > 1 && !text.contains(char::is_lowercase);
-                if is_macro(text) || is_upper && next.is_name() || text == "__attribute__" {
+                // `__attribute__`, `__deprecated_msg`.
+                if is_macro(text) || is_upper && next.is_name() || text.starts_with("__") {
                     reader.take_group("(");
                     let end = reader.taken.last().map_or(0, Word::end);
                     out.insert(0, (before, end));
