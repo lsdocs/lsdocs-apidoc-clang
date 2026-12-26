@@ -325,7 +325,6 @@ fn property_name(words: &[Word], depths: &[usize]) -> Option<usize> {
     if let Some(at) = of_block {
         return Some(at + 2);
     }
-    let is_macro = |text: &str| text.contains('_') && !text.contains(char::is_lowercase);
     let names = || (0..words.len()).filter(|&i| depths[i] == 0 && words[i].is_name());
     names()
         .rfind(|&i| !is_macro(words[i].text))
@@ -468,4 +467,50 @@ pub(crate) fn declared(text: &str) -> Option<(String, Signature)> {
         ..Signature::default()
     };
     Some((declared.name, signature))
+}
+
+/// Leaves out the macros and attributes after the name in `signature`, of
+/// the C declaration of `name`: `void f(void) NS_SWIFT_NAME(g())`.
+pub(crate) fn without_macros(signature: &mut Signature, name: &str) {
+    let Some(text) = &mut signature.text else {
+        return;
+    };
+    let mut reader = Reader {
+        words: Words { text, at: 0 },
+        taken: Vec::new(),
+    };
+    while reader.take().is_some_and(|w| w.text != name) {}
+    // From where to where, last first.
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    while let Some(next) = reader.peek(0) {
+        let before = reader.taken.last().map_or(0, Word::end);
+        match next.text {
+            // Its value may be one.
+            "=" => break,
+            "(" | "[" | "{" | "<" => {
+                reader.take_group(next.text);
+            }
+            text => {
+                reader.take();
+                if is_macro(text) || text == "__attribute__" {
+                    reader.take_group("(");
+                    let end = reader.taken.last().map_or(0, Word::end);
+                    out.insert(0, (before, end));
+                }
+            }
+        }
+    }
+    for (from, to) in out {
+        text.replace_range(from..to, "");
+        let links = &mut signature.links;
+        links.retain(|l| l.at[1] as usize <= from || l.at[0] as usize >= to);
+        for link in links.iter_mut().filter(|l| l.at[0] as usize >= to) {
+            link.at = link.at.map(|at| at - u32::try_from(to - from).unwrap_or(0));
+        }
+    }
+}
+
+/// Whether `text` looks like the name of a macro: `NS_UNAVAILABLE`.
+fn is_macro(text: &str) -> bool {
+    text.contains('_') && text.contains(char::is_uppercase) && !text.contains(char::is_lowercase)
 }

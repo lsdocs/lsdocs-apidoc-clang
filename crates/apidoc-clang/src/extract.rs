@@ -29,6 +29,7 @@ use lsdocs_apidoc_plugin::{Language, Run};
 use crate::Lang;
 use crate::marks::{Marks, Named, bare, may_name};
 use crate::overloads;
+use crate::stand_in;
 use crate::text::{self, Of, Stop};
 pub(crate) use obj_c::IN_C;
 
@@ -454,15 +455,17 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let labels = RefCell::default();
     // Headers of Objective-C that are parsed as C.
     let mut objective_c: Vec<String> = Vec::new();
+    // What headers of Objective-C include that is not there.
+    let mut missing: BTreeSet<String> = BTreeSet::new();
     let mut included: BTreeSet<PathBuf> = BTreeSet::new();
     let total = headers.len();
-    for (parsed, header) in headers.into_iter().enumerate() {
+    for (done, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
             return Err("cancelled".to_owned());
         }
         run.progress(
             "Parsing headers",
-            Some(u8::try_from(parsed * 100 / total).unwrap_or(100)),
+            Some(u8::try_from(done * 100 / total).unwrap_or(100)),
         );
         if !documented.insert(header.full.clone()) {
             continue;
@@ -491,17 +494,34 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         let conditional = source.contains("#if") || source.contains("# ");
         let unsaved =
             conditional.then(|| Unsaved::new(&header.full, format!("{source}\n#if 0\n#endif\n")));
-        let mut parser = index.parser(&header.full);
-        if let Some(unsaved) = &unsaved {
-            parser.unsaved(std::slice::from_ref(unsaved));
-        }
-        let tu = match parser
-            .arguments(&settings.arguments(mode, &include_dirs))
-            .detailed_preprocessing_record(true)
-            .skip_function_bodies(true)
-            .keep_going(true)
-            .parse()
+        let mut unsaved = Vec::from_iter(unsaved);
+        let mut arguments = settings.arguments(mode, &include_dirs);
+        let parse = |unsaved: &[Unsaved], arguments: &[String]| {
+            index
+                .parser(&header.full)
+                .unsaved(unsaved)
+                .arguments(arguments)
+                .detailed_preprocessing_record(true)
+                .skip_function_bodies(true)
+                .keep_going(true)
+                .parse()
+        };
+        let mut parsed = parse(&unsaved, &arguments);
+        let mut lacking = Vec::new();
+        if mode == Mode::ObjC
+            && let Ok(tu) = &parsed
         {
+            lacking = stand_in::missing(tu);
+            if !lacking.is_empty() && stand_in::is_needed(tu) {
+                let path = stand_in::path(root);
+                arguments.extend(["-include".to_owned(), path.display().to_string()]);
+                unsaved.push(Unsaved::new(path, stand_in::TEXT));
+                parsed = parse(&unsaved, &arguments);
+            }
+        }
+        let is_whole = lacking.is_empty();
+        missing.extend(lacking);
+        let tu = match parsed {
             Ok(tu) => tu,
             Err(e) => {
                 found.diagnostics.push(problem(format!(
@@ -514,7 +534,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         let errors = errors(&tu, &header);
         if mode == Mode::C && errors.iter().any(|e| e.starts_objective_c(&source)) {
             objective_c.push(header.shown.clone());
-        } else {
+        } else if is_whole {
+            // Those of one that is not follow from what it lacks.
             let errors = errors.into_iter().map(|e| problem(e.message));
             found.diagnostics.extend(errors);
         }
@@ -564,6 +585,9 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         item.members = walker.members(&tu.get_entity(), &[], false);
         if lang == Lang::ObjC {
             obj_c::mark_c(&mut item.members);
+            if !is_whole {
+                stand_in::forget_types(&mut item.members);
+            }
         }
         named.extend(walker.named());
         found.items.push(item);
@@ -588,6 +612,13 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             "{}: skipped: no header language for a file that {what}; map its extension to {} in `extensions`",
             files.join(", "),
             Mode::NAMES
+        )));
+    }
+    if !missing.is_empty() {
+        let missing: Vec<String> = missing.into_iter().collect();
+        found.diagnostics.push(problem(format!(
+            "not found: {}: what they declare stays text, and other errors are not reported; `args` or `obj_c_args` can say where they are",
+            missing.join(", ")
         )));
     }
     if !objective_c.is_empty() {
@@ -739,6 +770,9 @@ fn includes(tu: &TranslationUnit, dirs: &[PathBuf], root: &Path) -> Vec<PathBuf>
             continue;
         }
         let file = file.map(|f| plain(&f.get_path()));
+        if file.as_deref().is_some_and(stand_in::is) {
+            continue;
+        }
         if let Some(name) = directive.get_name() {
             let from = from.and_then(|f| f.get_path().parent().map(Path::to_owned));
             let places = from.iter().chain(dirs).map(|dir| plain(&dir.join(&name)));
@@ -1422,6 +1456,13 @@ impl Walker<'_> {
     ) -> Item {
         let mut item = Item::new(kind, full);
         item.signature = sig;
+        let name = item.name().to_owned();
+        if self.lang == Lang::ObjC
+            && item.kind != ItemKind::Macro
+            && let Some(signature) = &mut item.signature
+        {
+            crate::obj_c::without_macros(signature, &name);
+        }
         self.set_docs(&mut item, entity);
         item.location = self.location(entity);
         item.visibility = match entity.get_accessibility() {

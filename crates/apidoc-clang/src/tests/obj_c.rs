@@ -796,3 +796,159 @@ async fn methods_by_hand() {
         ]
     );
 }
+
+const KIT: &str = "\
+#import <UIKit/UIKit.h>
+#import <TargetConditionals.h>
+NS_ASSUME_NONNULL_BEGIN
+/// How.
+typedef NS_ENUM(NSInteger, Fit) {
+  /// All.
+  FitAll,
+  FitNone
+} NS_SWIFT_NAME(View.Fit);
+typedef NS_OPTIONS(NSUInteger, Edge) { EdgeTop API_AVAILABLE(ios(13.0)) = 1 << 0, EdgeLeft = 1 << 1 };
+typedef NSString *Kind NS_TYPED_EXTENSIBLE_ENUM;
+/// A view.
+UIKIT_EXTERN API_AVAILABLE(ios(13.0))
+@interface MyView : UIView <UITableViewDelegate, NSCopying> {
+@public
+  UIColor *shade;
+}
+/// Its tint.
+@property (nonatomic, weak, nullable) UIColor *tint API_AVAILABLE(ios(13.0));
+@property (nonatomic, copy) void (^done)(BOOL ok, UIEvent *_Nullable event);
+/// Draws.
+- (nullable UIColor *)drawIn:(UIView *)view at:(CGPoint)p NS_SWIFT_NAME(draw(in:at:));
+- (instancetype)initWithFrame:(CGRect)frame NS_UNAVAILABLE;
+@end
+FOUNDATION_EXPORT NSNotificationName const MyViewDidDraw;
+FOUNDATION_EXPORT NSString *const MyViewKey;
+struct MyPair { UIColor *color; CGFloat at; };
+UIColor *MyViewColor(MyView *view, UIEvent *event) NS_SWIFT_NAME(color(view:event:));
+NS_ASSUME_NONNULL_END
+";
+
+/// A machine without Apple's headers documents all the same.
+#[tokio::test]
+async fn without_apples_headers() {
+    let dir = Headers::new(
+        "obj-c-without",
+        &[
+            ("a.h", KIT),
+            (
+                "b.h",
+                "@import Foundation;\n#import \"a.h\"\n@interface B : MyView\n@end\n",
+            ),
+        ],
+    );
+    let options = json!({"paths": ["a.h", "b.h"], "extensions": {"h": "obj-c"}});
+    let found = dir.extract(options.clone());
+    let warnings = messages(&found);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("not found: <Foundation>, <TargetConditionals.h>, <UIKit/UIKit.h>"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("`obj_c_args`"), "{warnings:?}");
+    let shown: Vec<(String, String)> = found.items[0]
+        .members
+        .iter()
+        .flat_map(Item::walk)
+        .map(|i| (i.name().to_owned(), Lang::ObjC.signature(i)))
+        .collect();
+    let shown: Vec<(&str, &str)> = shown.iter().map(|(a, b)| (&**a, &**b)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("Fit", "typedef NS_ENUM(NSInteger, Fit)"),
+            ("FitAll", "FitAll"),
+            ("FitNone", "FitNone"),
+            ("Edge", "typedef NS_OPTIONS(NSUInteger, Edge)"),
+            ("EdgeTop", "EdgeTop = 1 << 0"),
+            ("EdgeLeft", "EdgeLeft = 1 << 1"),
+            ("Kind", "typedef NSString *Kind"),
+            (
+                "MyView",
+                "@interface MyView : UIView <UITableViewDelegate, NSCopying>"
+            ),
+            ("shade", "UIColor *shade"),
+            (
+                "tint",
+                "@property (nonatomic, weak, nullable) UIColor *tint"
+            ),
+            (
+                "done",
+                "@property (nonatomic, copy) void (^done)(BOOL ok, UIEvent *_Nullable event)"
+            ),
+            (
+                "drawIn:at:",
+                "- (nullable UIColor *)drawIn:(UIView *)view at:(CGPoint)p"
+            ),
+            (
+                "initWithFrame:",
+                "- (instancetype)initWithFrame:(CGRect)frame"
+            ),
+            (
+                "MyViewDidDraw",
+                "FOUNDATION_EXPORT NSNotificationName const MyViewDidDraw"
+            ),
+            ("MyViewKey", "FOUNDATION_EXPORT NSString *const MyViewKey"),
+            ("MyPair", "struct MyPair"),
+            ("color", "UIColor *color"),
+            ("at", "CGFloat at"),
+            (
+                "MyViewColor",
+                "UIColor *MyViewColor(MyView *view, UIEvent *event)"
+            ),
+        ]
+    );
+    // Nothing clang made up for what it does not know.
+    for item in found.items.iter().flat_map(Item::walk) {
+        assert_eq!(item.ty, None, "{}", item.name());
+    }
+    assert_eq!(
+        find(&found.items, "MyView").docs.as_deref(),
+        Some("A view.")
+    );
+    assert_eq!(members(&found.items[1]), ["class B"]);
+    assert_eq!(
+        linked_in(find(&found.items, "MyViewColor")),
+        ["MyView -> MyView (type)"]
+    );
+    // It is nowhere, and nothing waits for it.
+    assert!(!dir.0.join("lsdocs-stand-in.h").exists());
+    let files = format!("{:?}", found.files);
+    assert!(!files.contains("stand-in"), "{files}");
+
+    let out = build(&dir.0, options, &[("a.md", ALL)]).await;
+    let text = plain_text(&out.documents[0].0.children);
+    assert!(!text.contains("int *"), "{text}");
+}
+
+#[test]
+fn with_headers_given() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface A : NSObject
+- (Missing *)f;
+@end
+";
+    let (_dir, found) = read("obj-c-given", &[("a.h", header)]);
+    let messages = messages(&found);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].starts_with("a.h:3: "), "{messages:?}");
+}
+
+#[test]
+fn a_missing_quoted_include_is_an_error() {
+    let dir = Headers::new(
+        "obj-c-quoted",
+        &[("a.h", "#import \"Mine.h\"\n@protocol P\n@end\n")],
+    );
+    let found = dir.extract(json!({"paths": [{"path": "a.h", "language": "obj-c"}]}));
+    let messages = messages(&found);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].starts_with("a.h:1: 'Mine.h'"), "{messages:?}");
+    find(&found.items, "P");
+}
