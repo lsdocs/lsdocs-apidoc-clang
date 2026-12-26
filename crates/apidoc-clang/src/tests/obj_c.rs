@@ -416,7 +416,7 @@ NS_CLASS_AVAILABLE_IOS(2_0) @interface A : NSObject
 @property int plain API_AVAILABLE(ios(13.0));
 - (NSString *)textIn:(CGRect)r // where
     at:(int)n NS_SWIFT_NAME(text(in:at:)) API_AVAILABLE(ios(13.0), macos(10.15));
-- (void)log:(NSString *)format, ... __attribute__((format(printf, 1, 2)));
+- (void)log:(NSString *)format, ... __attribute__((format(__NSString__, 1, 2)));
 - (void)each:(void (NS_NOESCAPE ^)(int i, BOOL *stop))block;
 - (void)use:(int) __attribute__((unused)) n;
 @end
@@ -829,6 +829,7 @@ FOUNDATION_EXPORT NSNotificationName const MyViewDidDraw;
 FOUNDATION_EXPORT NSString *const MyViewKey;
 struct MyPair { UIColor *color; CGFloat at; };
 UIColor *MyViewColor(MyView *view, UIEvent *event) NS_SWIFT_NAME(color(view:event:));
+void MyViewShow(MyView *view);
 NS_ASSUME_NONNULL_END
 ";
 
@@ -904,6 +905,7 @@ async fn without_apples_headers() {
                 "MyViewColor",
                 "UIColor *MyViewColor(MyView *view, UIEvent *event)"
             ),
+            ("MyViewShow", "void MyViewShow(MyView *view)"),
         ]
     );
     // Nothing clang made up for what it does not know.
@@ -915,10 +917,11 @@ async fn without_apples_headers() {
         Some("A view.")
     );
     assert_eq!(members(&found.items[1]), ["class B"]);
-    assert_eq!(
-        linked_in(find(&found.items, "MyViewColor")),
-        ["MyView -> MyView (class)"]
-    );
+    let to_view = "MyView -> MyView (class)";
+    assert_eq!(linked_in(find(&found.items, "MyViewShow")), [to_view]);
+    // libclang 10 has none beside a type it does not know.
+    let beside = linked_in(find(&found.items, "MyViewColor"));
+    assert!(beside.iter().all(|link| link == to_view), "{beside:?}");
     // It is nowhere, and nothing waits for it.
     assert!(!dir.0.join("lsdocs-stand-in.h").exists());
     let files = format!("{:?}", found.files);
