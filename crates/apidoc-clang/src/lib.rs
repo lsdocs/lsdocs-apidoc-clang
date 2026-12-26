@@ -1,5 +1,5 @@
-//! The first-party plugin documenting C and C++ APIs from their headers,
-//! with libclang.
+//! The first-party plugin documenting C, C++ and Objective-C APIs from
+//! their headers, with libclang.
 //!
 //! libclang is loaded when the plugin runs, not linked: building lsdocs
 //! needs no LLVM, using this plugin needs libclang 10 or later installed
@@ -7,8 +7,8 @@
 //! `args` given: include directories, defines), so types and templates
 //! are clang's; nothing is compiled or run.
 //!
-//! One plugin, `apidoc-clang`, for both languages, each with its domain
-//! as Sphinx has it (`c` and `cpp`):
+//! One plugin, `apidoc-clang`, for these languages, each with its domain:
+//! `c` and `cpp`, as Sphinx has them, and `obj-c`:
 //!
 //! ```toml
 //! [[plugins]]
@@ -37,7 +37,8 @@
 //!   header is named from the outermost entry holding it, and a nested
 //!   directory is no include directory of its own.
 //! - **A header's language** is the one its extension maps to: `.h` is
-//!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++.
+//!   C; `.hh`, `.hpp`, `.hxx`, `.h++`, `.ipp` and `.tpp` are C++. None is
+//!   Objective-C (`obj-c`) unless a setting says so.
 //!   `extensions` changes or adds mappings (`{ h = "cpp" }` for a C++
 //!   project whose headers are `.h`); a `paths` entry's `language` wins
 //!   over it. In a directory, only files whose extension is mapped are
@@ -48,8 +49,9 @@
 //!   extension is mapped or its entry names a `language`; else it is
 //!   skipped, with a warning.
 //!   Each header is parsed once, in its language (`-x c
-//!   -std=c17` or `-x c++ -std=c++20`, then `args`, then `c_args` or
-//!   `cpp_args`), and its items are that language's domain's.
+//!   -std=c17`, `-x c++ -std=c++20` or `-x objective-c`, then `args`, then
+//!   `c_args`, `cpp_args` or `obj_c_args`), and its items are that
+//!   language's domain's.
 //! - **Names** carry no header: C has one global namespace and C++
 //!   qualifies names by namespaces and classes only, so `add` declared in
 //!   `mylib/foo.h` is `add` (anchor `c.add`), and `ns::f` is `ns::f`. A
@@ -59,6 +61,11 @@
 //!   `extern "C++"` block's items) is documented as a `cpp` item and is
 //!   also `c`'s, by its unqualified name, at the same place, so `c` roles
 //!   and other projects' C references find it.
+//! - **Objective-C:** a method is named by its class and selector,
+//!   `Shape.drawIn:at:`, which may be written `-[Shape drawIn:at:]` too.
+//!   What is C in such a header is documented as `obj-c`'s, and is also
+//!   `c`'s. Without Apple's headers, a small stand-in for them is parsed
+//!   first, and a warning says which were not found.
 //! - **Constructs:** methods, constructors, destructors and conversion
 //!   functions are `function`s to directives and roles
 //!   (`cpp:auto-function`, `cpp:func`), constants `variable`s, and an
@@ -110,22 +117,34 @@
 //!   (with their auto directives), and `cpp:current-namespace`, which
 //!   sets the current namespace; C's roles, plus `cpp:class`,
 //!   `cpp:concept` and `cpp:any`. Its references fall back to `c`.
+//! - **The `obj-c` domain** (or `obj-cpp`): C's directives and roles, plus
+//!   `obj-c:class`, `obj-c:protocol`, `obj-c:method`,
+//!   `obj-c:class-method`, `obj-c:property` and `obj-c:ivar` (with their
+//!   auto directives), and the roles `obj-c:class`, `obj-c:protocol`,
+//!   `obj-c:meth`, `obj-c:instance-meth`, `obj-c:class-meth`,
+//!   `obj-c:prop` and `obj-c:ivar`. Its references fall back to `c`, then
+//!   `cpp`, and those of `cpp` to it.
 //!
 //! The plugin writes no pages: pages place its items with the
 //! `auto-*` directives.
 //!
 //! Settings: `paths` (required), `args` (compiler arguments for every
-//! header), `c_args` and `cpp_args` (for one language's), `extensions`,
+//! header), `c_args`, `cpp_args` and `obj_c_args` (for one language's),
+//! `extensions`,
 //! and those of the framework (`private`, `doc_format`, `doc_style`,
-//! `groups`, `auto_directive_defaults`, and `primary`, which names `c` or `cpp`).
+//! `groups`, `auto_directive_defaults`, and `primary`, which names `c`, `cpp`
+//! or `obj-c`).
 
 mod extract;
 mod marks;
+mod obj_c;
 mod overloads;
+mod stand_in;
 #[cfg(test)]
 mod tests;
 mod text;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use lsdocs_apidoc::index::split_name;
@@ -143,7 +162,8 @@ pub fn plugin() -> Plugin {
     lsdocs_apidoc_plugin::family(Clang, env!("CARGO_PKG_VERSION"))
 }
 
-/// C and C++ through libclang: the family of the `c` and `cpp` domains.
+/// C, C++ and Objective-C through libclang: the family of the `c`, `cpp`
+/// and `obj-c` domains.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Clang;
 
@@ -154,17 +174,8 @@ pub enum Lang {
     C,
     /// C++, the `cpp` domain.
     Cpp,
-}
-
-impl Lang {
-    /// The language a settings value names: `c` or `cpp`.
-    fn named(name: &str) -> Option<Self> {
-        match name {
-            "c" => Some(Lang::C),
-            "cpp" => Some(Lang::Cpp),
-            _ => None,
-        }
-    }
+    /// Objective-C, the `obj-c` domain.
+    ObjC,
 }
 
 impl Family for Clang {
@@ -175,7 +186,7 @@ impl Family for Clang {
     }
 
     fn languages(&self) -> &[Lang] {
-        &[Lang::C, Lang::Cpp]
+        &[Lang::C, Lang::Cpp, Lang::ObjC]
     }
 
     fn settings(&self) -> &[(&str, Kind)] {
@@ -185,7 +196,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "1".to_owned()
+        "2".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
@@ -199,9 +210,11 @@ impl Family for Clang {
     }
 
     /// An item in an `extern "C"` block of a C++ header is also `c`'s, by
-    /// its unqualified name.
+    /// its unqualified name, and so is what is C of an Objective-C header.
     fn also_in(&self, item: &Item) -> Vec<(String, Vec<String>)> {
-        if item.extra.get("linkage").map(String::as_str) == Some("C") {
+        if item.extra.contains_key(extract::IN_C) {
+            vec![("c".to_owned(), item.path.clone())]
+        } else if item.extra.get("linkage").map(String::as_str) == Some("C") {
             vec![("c".to_owned(), vec![item.name().to_owned()])]
         } else {
             Vec::new()
@@ -215,6 +228,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("args", Kind::Array),
     ("c_args", Kind::Array),
     ("cpp_args", Kind::Array),
+    ("obj_c_args", Kind::Array),
     ("extensions", Kind::Table),
 ];
 
@@ -223,6 +237,7 @@ impl Language for Lang {
         match self {
             Lang::C => "c",
             Lang::Cpp => "cpp",
+            Lang::ObjC => "obj-c",
         }
     }
 
@@ -230,18 +245,34 @@ impl Language for Lang {
         match self {
             Lang::C => "C",
             Lang::Cpp => "C++",
+            Lang::ObjC => "Objective-C",
         }
     }
 
     fn code_language(&self) -> &str {
-        self.domain()
+        match self {
+            Lang::ObjC => "objective-c",
+            _ => self.domain(),
+        }
     }
 
     fn separator(&self) -> &str {
         match self {
-            Lang::C => ".",
+            Lang::C | Lang::ObjC => ".",
             Lang::Cpp => "::",
         }
+    }
+
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        match self {
+            Lang::ObjC => obj_c::read_name(name),
+            _ => Cow::Borrowed(name),
+        }
+    }
+
+    /// A selector shows what it takes: `Shape.drawIn:at:`.
+    fn shows_parentheses(&self, _kind: &ItemKind, path: &[String]) -> bool {
+        *self != Lang::ObjC || path.len() < 2
     }
 
     fn settings(&self) -> &[(&str, Kind)] {
@@ -278,22 +309,36 @@ impl Language for Lang {
     }
 
     /// A hand-written declaration, as C writes it: `int add(int a, int
-    /// b)`, `struct point`, `double x`, `MAX(a, b)`.
+    /// b)`, `struct point`, `double x`, `MAX(a, b)`, or Objective-C:
+    /// `- (void)draw`, `Shape.drawIn:at:`.
     fn describe(&self, construct: &Construct, signature: &str, scope: &[String]) -> Option<Item> {
-        let name = declared_name(signature)?;
+        let signature = signature.trim();
+        let as_written = |name: String| {
+            let signature = Signature {
+                text: Some(signature.to_owned()),
+                ..Signature::default()
+            };
+            (name, signature)
+        };
+        let own = match self {
+            Lang::ObjC => obj_c::declared(signature)
+                .or_else(|| Some(as_written(obj_c::method_name(signature)?))),
+            _ => None,
+        };
+        let (name, signature) = match own {
+            Some(own) => own,
+            None => as_written(declared_name(signature)?),
+        };
         let mut path = scope.to_vec();
         path.extend(split_name(&name));
         let mut item = Item::new(construct.kind.clone(), path);
         item.construct = Some(construct.name.clone());
-        item.signature = Some(Signature {
-            text: Some(signature.trim().to_owned()),
-            ..Signature::default()
-        });
+        item.signature = Some(signature);
         Some(item)
     }
 }
 
-/// The `c` or `cpp` vocabulary.
+/// The vocabulary of `lang`: C's, with what the language adds.
 fn vocabulary(lang: Lang) -> Vocabulary {
     let cpp = lang == Lang::Cpp;
     let mut constructs = vec![
@@ -360,9 +405,33 @@ fn vocabulary(lang: Lang) -> Vocabulary {
             role("union", &["union"]),
             role("enum", &["enum"]),
             role("enumerator", &["enumerator"]),
-            role("type", &["type", "struct", "union", "enum"]),
-            role("obj", &[]),
         ]);
+        let mut types = vec!["type", "struct", "union", "enum"];
+        if lang == Lang::ObjC {
+            types.extend(["class", "protocol"]);
+            // Of the constructs of one kind, the first is what an item is
+            // that names none.
+            constructs.extend([
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("protocol", ItemKind::Interface, "protocol"),
+                Construct::new("category", ItemKind::Class, "category"),
+                Construct::new("method", ItemKind::Method, "method"),
+                Construct::new("class-method", ItemKind::Function, "class-method"),
+                Construct::new("property", ItemKind::Property, "property"),
+                Construct::new("ivar", ItemKind::Field, "ivar"),
+            ]);
+            roles.extend([
+                role("class", &["class"]),
+                role("protocol", &["protocol"]),
+                role("category", &["category"]),
+                role("meth", &["method", "class-method"]),
+                role("instance-meth", &["method"]),
+                role("class-meth", &["class-method"]),
+                role("prop", &["property"]),
+                role("ivar", &["ivar"]),
+            ]);
+        }
+        roles.extend([role("type", &types), role("obj", &[])]);
     }
     Vocabulary {
         constructs,
@@ -372,11 +441,11 @@ fn vocabulary(lang: Lang) -> Vocabulary {
             Alias::directive("var", "variable"),
             Alias::directive("type", "type-alias"),
         ],
-        domain_alias: None,
-        fallback: if cpp {
-            vec!["c".to_owned()]
-        } else {
-            Vec::new()
+        domain_alias: (lang == Lang::ObjC).then(|| "obj-cpp".to_owned()),
+        fallback: match lang {
+            Lang::C => Vec::new(),
+            Lang::Cpp => vec!["c".to_owned(), "obj-c".to_owned()],
+            Lang::ObjC => vec!["c".to_owned(), "cpp".to_owned()],
         },
     }
 }

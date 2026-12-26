@@ -3,6 +3,7 @@
 //! These load libclang (10 or later), which must be installed.
 
 mod elsewhere;
+mod obj_c;
 mod signature_links;
 mod templates;
 
@@ -493,7 +494,7 @@ fn names(syntax: &Syntax) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
-fn declares_the_c_and_cpp_vocabularies() {
+fn declares_the_vocabularies() {
     assert!(
         family_problems(&Clang).is_empty(),
         "{:?}",
@@ -501,7 +502,7 @@ fn declares_the_c_and_cpp_vocabularies() {
     );
     assert_eq!(Clang.name(), "clang");
     let domains: Vec<&str> = Clang.languages().iter().map(|l| l.domain()).collect();
-    assert_eq!(domains, ["c", "cpp"]);
+    assert_eq!(domains, ["c", "cpp", "obj-c"]);
     let (directives, roles) = names(&family_syntax(&Clang, None));
     let c_constructs = [
         "function",
@@ -515,9 +516,21 @@ fn declares_the_c_and_cpp_vocabularies() {
         "macro",
     ];
     let cpp_constructs = ["namespace", "class", "enum-class", "enum-struct", "concept"];
+    let obj_c_constructs = [
+        "class",
+        "protocol",
+        "category",
+        "method",
+        "class-method",
+        "property",
+        "ivar",
+    ];
+    // `obj-cpp` is another name of `obj-c`.
     let expected_directives: Vec<String> = [
         ("c", &c_constructs[..], &[][..]),
         ("cpp", &c_constructs[..], &cpp_constructs[..]),
+        ("obj-c", &c_constructs[..], &obj_c_constructs[..]),
+        ("obj-cpp", &c_constructs[..], &obj_c_constructs[..]),
     ]
     .iter()
     .flat_map(|(domain, common, more)| {
@@ -567,9 +580,23 @@ fn declares_the_c_and_cpp_vocabularies() {
         "any",
         "obj",
     ];
+    let obj_c_roles = [
+        "class",
+        "protocol",
+        "category",
+        "meth",
+        "instance-meth",
+        "class-meth",
+        "prop",
+        "ivar",
+    ];
     let mut expected_roles: Vec<String> = c_roles
         .iter()
         .map(|r| format!("c:{r}"))
+        .chain(["obj-c", "obj-cpp"].iter().flat_map(|domain| {
+            let roles = c_roles.iter().chain(&obj_c_roles);
+            roles.map(move |r| format!("{domain}:{r}"))
+        }))
         .chain(cpp_roles.iter().map(|r| format!("cpp:{r}")))
         .collect();
     expected_roles.sort();
@@ -588,7 +615,13 @@ fn declares_the_c_and_cpp_vocabularies() {
     );
     assert_eq!(takes(Lang::Cpp, "class"), ["class", "struct"]);
     let cpp = Lang::Cpp.vocabulary();
-    assert_eq!(cpp.fallback, ["c"]);
+    assert_eq!(cpp.fallback, ["c", "obj-c"]);
+    assert_eq!(Lang::ObjC.vocabulary().fallback, ["c", "cpp"]);
+    assert_eq!(takes(Lang::ObjC, "meth"), ["method", "class-method"]);
+    assert_eq!(
+        takes(Lang::ObjC, "type"),
+        ["type", "struct", "union", "enum", "class", "protocol"]
+    );
     assert_eq!(cpp.construct("struct").unwrap().object_type, "class");
     assert_eq!(cpp.construct("variable").unwrap().object_type, "member");
     assert_eq!(
@@ -1043,7 +1076,7 @@ fn names_are_mentions() {
             &[],
         ),
     ] {
-        let converted = super::text::convert(text, "c");
+        let converted = super::text::convert(text, "c", None);
         let mut docs = converted.docs.clone();
         let mut found = Vec::new();
         for (i, node) in converted.nodes.iter().enumerate() {
@@ -1220,7 +1253,7 @@ fn references_to_labels() {
 fn many_open_links_are_read_fast() {
     let text = "See \\link a b\n".repeat(4000);
     let start = std::time::Instant::now();
-    let converted = super::text::convert(&text, "c");
+    let converted = super::text::convert(&text, "c", None);
     assert!(converted.nodes.is_empty());
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
@@ -1487,8 +1520,9 @@ async fn writes_link_roles() {
         .map(|e| e.value)
         .collect();
     for entry in [
-        json!({"domain": "cpp", "role": "func", "kinds": ["function"], "domains": ["cpp", "c"]}),
+        json!({"domain": "cpp", "role": "func", "kinds": ["function"], "domains": ["cpp", "c", "obj-c"]}),
         json!({"domain": "c", "role": "func", "kinds": ["function"], "domains": ["c"]}),
+        json!({"domain": "obj-c", "role": "func", "kinds": ["function"], "domains": ["obj-c", "c", "cpp"]}),
     ] {
         assert!(entries.contains(&entry), "no {entry} in {entries:#?}");
     }

@@ -5,9 +5,9 @@ built on an LSP-style protocol, whose parsers, transformers and renderers
 are plugins.
 
 `crates/apidoc-clang` (`lsdocs-apidoc-clang`, builtin `apidoc-clang`):
-documents C and C++ headers with libclang, one plugin for both
-languages: each header in its language (by its extension, or a setting),
-its items in the `c` or `cpp` domain, their comments read as Doxygen's:
+documents C, C++ and Objective-C headers with libclang, one plugin for
+all: each header in its language (by its extension, or a setting),
+its items in the `c`, `cpp` or `obj-c` domain, their comments read as Doxygen's:
 references (`\ref`, `\link`, `#name`) here, sections (`\param`) by
 lsdocs-apidoc, and markup (`\code`, `\b`) by parser-myst. It writes no
 pages: pages place its items with the `auto-*` directives. C++
@@ -22,6 +22,58 @@ API pages) document.
 
 The plugin's settings and output are described in the lsdocs
 documentation (https://lsdocs.github.io, "apidoc-clang").
+
+## Objective-C
+
+A header is Objective-C if a setting says so; `.h` alone is C:
+
+```toml
+paths = ["include"]
+extensions = { h = "obj-c" }
+# or, for some: paths = [{ path = "include/kit", language = "obj-c" }]
+obj_c_args = ["-DKIT=1"]  # for these headers only, after `args`
+```
+
+The domain `obj-c` has the directives and roles of `c`, and these. `obj-cpp` is
+another name for it.
+
+| Directive | Auto directive | Role |
+|---|---|---|
+| `obj-c:class` | `obj-c:auto-class` | `obj-c:class` |
+| `obj-c:protocol` | `obj-c:auto-protocol` | `obj-c:protocol` |
+| `obj-c:method` | `obj-c:auto-method` | `obj-c:meth`, `obj-c:instance-meth` |
+| `obj-c:class-method` | `obj-c:auto-class-method` | `obj-c:meth`, `obj-c:class-meth` |
+| `obj-c:property` | `obj-c:auto-property` | `obj-c:prop` |
+| `obj-c:ivar` | `obj-c:auto-ivar` | `obj-c:ivar` |
+
+A method is named by its class and its selector, colons included. These all name
+the same one, in roles, directives, settings and comments:
+
+```markdown
+{obj-c:meth}`Shape.drawIn:at:`
+{obj-c:meth}`Shape::drawIn:at:`
+{obj-c:meth}`-[Shape drawIn:at:]`
+```
+
+- If a class has both `+count` and `-count`, `obj-c:meth` leads to the one declared
+  first; the other two roles take one kind only.
+- In comments, `-[Shape drawIn:at:]` is a link without a command. `\protocol` and
+  `\property` name what a comment documents, like `\class` and `\fn`.
+- Functions, enums and other C in such a header are items of `obj-c`, and roles of
+  `c` find them too.
+- Signatures show no attributes after the name, nor macros named in capitals
+  (`NS_SWIFT_NAME(...)`, `API_AVAILABLE(...)`). The accessors of a property are shown only if they are
+  written out.
+- Instance variables that are not `@public` are protected, or private.
+- A reference to a class and a protocol of one name leads to the class;
+  `obj-c:protocol` leads to the protocol.
+- Methods that a macro of the project's own declares are not documented.
+
+Apple's headers need not be there. Without them the plugin puts in a small stand-in
+for the common macros and types (`NS_ENUM`, `NSString`), and warns once of the
+headers it did not find. To have the types of a framework known, give clang its
+headers, with `-isysroot`, `-F` or `-isystem` in `obj_c_args`; `@import` needs
+`-fmodules` too.
 
 ## Groups
 
@@ -260,6 +312,5 @@ goes for an item with `\private`, and for the text from `\internal` to
 
 ## TODO
 
-- [ ] Objective-C (and Objective-C++): libclang parses them too; an
-      `objc` domain (classes, protocols, categories, methods by
-      selector) would join `c` and `cpp` in the plugin.
+- [ ] Objective-C: categories and class extensions, which are left out, the
+      comments of overridden methods, and Objective-C++ headers.

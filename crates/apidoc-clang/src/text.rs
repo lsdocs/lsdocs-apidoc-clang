@@ -1,9 +1,10 @@
 //! Declarations as written, and the references in Doxygen comments.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::extract::{declares_concept, may_be_concept, path_of};
 use crate::marks::{may_name, naming};
+use crate::obj_c::is_bracketed;
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
 use clang::{Entity, EntityKind, EntityVisitResult};
@@ -14,7 +15,7 @@ use lsdocs_apidoc::index::{end_of_arguments, split_name};
 use lsdocs_apidoc::{DocNode, DocSpan, RecordedNode, Signature, SignatureLink, placeholder};
 
 /// Declarations longer than this put each parameter on its own line.
-const MAX_LINE: usize = 100;
+pub(crate) const MAX_LINE: usize = 100;
 
 /// Macro bodies and initializers longer than this are cut (`...`).
 const MAX_VALUE: usize = 80;
@@ -34,11 +35,11 @@ pub(crate) enum Stop {
 
 /// One piece of a declaration's text: a token, and whether whitespace
 /// came before it in the source.
-struct Piece {
-    text: String,
-    space: bool,
-    /// Where the token starts in the source; 0 for a body.
-    at: u32,
+pub(crate) struct Piece {
+    pub text: String,
+    pub space: bool,
+    /// Where the token starts in the source; 0 for one that is not there.
+    pub at: u32,
 }
 
 /// Whether what is at `location` comes from a macro. Its spelling location
@@ -310,7 +311,21 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             }
         }
     }
-    let mut types = types(entity, last_end.unwrap_or_default());
+    let end = last_end.unwrap_or_default();
+    Some(laid_out(entity, &pieces, head_end, end, wrap))
+}
+
+/// The signature of `entity` made of `pieces`, which end at `end` in the
+/// source, a line break after the one at `head_end`. `wrap` breaks lines,
+/// adding whitespace only.
+pub(crate) fn laid_out(
+    entity: &Entity,
+    pieces: &[Piece],
+    head_end: Option<usize>,
+    end: u32,
+    wrap: fn(&str) -> String,
+) -> Signature {
+    let mut types = types(entity, end);
     // The types named, by where in `out`.
     let mut named = Vec::new();
     let mut out = String::new();
@@ -331,7 +346,8 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     let links = named.into_iter().filter_map(|(at, mut link)| {
         let end = at + link.name.len();
         let arguments = &out[end..];
-        if arguments.trim_start().starts_with('<')
+        if link.is_template
+            && arguments.trim_start().starts_with('<')
             && let Some(length) = end_of_arguments(arguments.trim_start())
             && let Some(last) = link.target.last_mut()
         {
@@ -347,11 +363,11 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             role: link.role.to_owned(),
         })
     });
-    Some(Signature {
+    Signature {
         links: links.collect(),
         text: Some(text),
         ..Signature::default()
-    })
+    }
 }
 
 /// Where what is at `at` in `text` is in `laid_out`, which differs from it
@@ -368,6 +384,8 @@ struct Named {
     /// Its full path, without the arguments written after it.
     target: Vec<String>,
     role: &'static str,
+    /// Whether arguments after it may make it another item.
+    is_template: bool,
 }
 
 /// The types and concepts `entity` names before `end`, by where in the
@@ -390,7 +408,11 @@ fn types(entity: &Entity, end: u32) -> HashMap<u32, Named> {
         }
         if matches!(
             child.get_kind(),
-            EntityKind::TypeRef | EntityKind::TemplateRef
+            EntityKind::TypeRef
+                | EntityKind::TemplateRef
+                | EntityKind::ObjCClassRef
+                | EntityKind::ObjCSuperClassRef
+                | EntityKind::ObjCProtocolRef
         ) && let Some(at) = child.get_location().map(|l| l.get_file_location())
             && at.file == Some(file)
             && let Some(named) = child.get_reference().and_then(|r| named(&r))
@@ -413,6 +435,14 @@ fn named(entity: &Entity) -> Option<Named> {
         return None;
     }
     let name = entity.get_name()?;
+    // A word of Objective-C, though clang has it as a typedef of its own.
+    if matches!(name.as_str(), "instancetype" | "id" | "Class" | "SEL")
+        && entity
+            .get_location()
+            .is_none_or(|at| at.get_expansion_location().file.is_none())
+    {
+        return None;
+    }
     let mut target = path_of(entity);
     let last = target.pop()?;
     // `struct tag` in a function's parameters may be its first mention.
@@ -426,11 +456,22 @@ fn named(entity: &Entity) -> Option<Named> {
     }
     target.push(last);
     // Which reads all of the declaration: not for each mention of a class.
-    let role = match may_be_concept(entity) && declares_concept(entity) {
-        true => "concept",
-        false => "type",
+    let role = match entity.get_kind() {
+        EntityKind::ObjCInterfaceDecl => "class",
+        EntityKind::ObjCProtocolDecl => "protocol",
+        _ if may_be_concept(entity) && declares_concept(entity) => "concept",
+        _ => "type",
     };
-    Some(Named { name, target, role })
+    let is_template = !matches!(
+        entity.get_kind(),
+        EntityKind::ObjCInterfaceDecl | EntityKind::ObjCProtocolDecl
+    );
+    Some(Named {
+        name,
+        target,
+        role,
+        is_template,
+    })
 }
 
 /// A function declaration over [`MAX_LINE`] with its parameters one per
@@ -1072,10 +1113,12 @@ struct Taken {
 /// [`DocNode::Mention`]. Everything else stays: sections
 /// (`\param`, `@return`, ...) are the docstring parser's, and markup
 /// (`\c`, `\code`) the markup parser's. Code is left as written: in
-/// backticks, fences, `\code` and `\verbatim`.
-pub(crate) fn convert(text: &str, domain: &str) -> Converted {
+/// backticks, fences, `\code` and `\verbatim`. In Objective-C, a name may
+/// also be one of its methods, of which `selectors` are known.
+pub(crate) fn convert(text: &str, domain: &str, selectors: Option<&BTreeSet<String>>) -> Converted {
     let mut b = Builder {
         domain,
+        selectors,
         out: Converted::default(),
     };
     let mut code = Code::default();
@@ -1193,9 +1236,9 @@ const TEXT_AFTER: [&str; 36] = [
 ];
 
 /// The name `word`, without its punctuation, starts with if it is one that
-/// Doxygen makes a link of: `name()`, `::name`, `a::b`, `a::b(int)`.
-fn mentioned(word: &str) -> Option<&str> {
-    let (name, _) = split_punct(word);
+/// Doxygen makes a link of: `name()`, `::name`, `a::b`, `a::b(int)`; `name`
+/// is it without the punctuation. A `selector` may be in it.
+fn mentioned(name: &str, selector: bool) -> Option<&str> {
     let name = match name.find('(') {
         Some(at) if &name[at..] != "()" => &name[..at],
         _ => name,
@@ -1204,7 +1247,9 @@ fn mentioned(word: &str) -> Option<&str> {
     let is_part = |part: &str| {
         let part = part.strip_prefix('~').unwrap_or(part);
         part.starts_with(|c: char| c.is_alphabetic() || c == '_')
-            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || selector && c == ':')
     };
     ((path.len() < name.len() || path.contains("::"))
         && path
@@ -1365,6 +1410,8 @@ fn has_command(line: &str, name: &str) -> bool {
 /// What [`convert`] builds.
 struct Builder<'a> {
     domain: &'a str,
+    /// The selectors a name may end in, in Objective-C.
+    selectors: Option<&'a BTreeSet<String>>,
     out: Converted,
 }
 
@@ -1413,7 +1460,18 @@ impl Builder<'_> {
         let mut words: Vec<(usize, &str)> = Vec::new();
         let mut at = 0;
         for word in line.split([' ', '\n']) {
-            words.push((at, word));
+            // `-[Shape drawIn:at:]` is one word.
+            match words.last_mut() {
+                Some((from, last))
+                    if self.selectors.is_some()
+                        && is_bracketed(last.trim_start_matches('('))
+                        && !last.contains(']')
+                        && word.contains(']') =>
+                {
+                    *last = &line[*from..at + word.len()];
+                }
+                _ => words.push((at, word)),
+            }
             at += word.len() + 1;
         }
         let names = !lists_names(line);
@@ -1438,7 +1496,7 @@ impl Builder<'_> {
             let found = self.construct(line, &words, i).or_else(|| {
                 let taken = i > 0
                     && command(words[i - 1].1).is_some_and(|name| !TEXT_AFTER.contains(&name));
-                let name = mentioned(word).filter(|_| names && !taken)?;
+                let name = self.mention(word).filter(|_| names && !taken)?;
                 let node = DocNode::Mention {
                     domain: self.domain.to_owned(),
                     target: name.trim_start_matches("::").to_owned(),
@@ -1456,6 +1514,33 @@ impl Builder<'_> {
             i += used;
         }
         self.plain(&line[run..], line_at + run);
+    }
+
+    /// `word` without its trailing punctuation, which the last `:` of a
+    /// selector is not: `drawIn:at:`, or `drawIn:` if that is known.
+    fn name<'w>(&self, word: &'w str) -> &'w str {
+        let (name, rest) = split_punct(word);
+        let Some(selectors) = self.selectors.filter(|_| rest.starts_with(':')) else {
+            return name;
+        };
+        let whole = &word[..=name.len()];
+        let selector = whole.rsplit("::").next().unwrap_or(whole);
+        let selector = selector.rsplit('.').next().unwrap_or(selector);
+        let inner = selector.trim_end_matches(':');
+        match inner.contains(':') || selectors.contains(selector) {
+            true => whole,
+            false => name,
+        }
+    }
+
+    /// The name `word` starts with, if it is to be a link (see
+    /// [`mentioned`]).
+    fn mention<'w>(&self, word: &'w str) -> Option<&'w str> {
+        if self.selectors.is_some() && is_bracketed(word) {
+            let end = word.find(']')? + 1;
+            return word.contains(' ').then_some(&word[..end]);
+        }
+        mentioned(self.name(word), self.selectors.is_some())
     }
 
     /// The construct the word `words[i]` starts: where it ends in `line`,
@@ -1482,7 +1567,7 @@ impl Builder<'_> {
         };
         match (command, argument) {
             (Some("ref"), Some(&(at, arg))) => {
-                let (name, _) = split_punct(arg);
+                let name = self.name(arg);
                 if name.is_empty() {
                     return None;
                 }
@@ -1525,7 +1610,7 @@ impl Builder<'_> {
                 if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                     return None;
                 }
-                let (name, _) = split_punct(name);
+                let name = self.name(name);
                 // `#move(Vec, bool)`: its parameters are text after it.
                 let name = match name.split_once('(') {
                     Some((before, inside)) if !inside.contains(')') => before,
@@ -1811,6 +1896,7 @@ mod tests {
         let converted = convert(
             "Use \\c foo and @ref Baz. (see \\ref g)\nSee #VEC_MAX or `#x`.\n@param x - The x.",
             "c",
+            None,
         );
         let t = placeholder;
         assert_eq!(

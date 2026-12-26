@@ -1,6 +1,6 @@
 [package]
 name = "lsdocs-apidoc-clang"
-description = "The first-party plugin documenting C and C++ APIs with libclang."
+description = "The first-party plugin documenting C, C++ and Objective-C APIs with libclang."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
