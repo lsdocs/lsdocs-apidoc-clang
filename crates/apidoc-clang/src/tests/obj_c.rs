@@ -653,6 +653,212 @@ async fn items_of_one_name() {
     }
 }
 
+/// The sign says which of two methods is meant.
+#[tokio::test]
+async fn signs_of_methods() {
+    let (dir, _) = read("obj-c-page-signs", &[("a.h", NAMES)]);
+    let text = format!(
+        "{ALL}{{obj-c:instance-meth}}`Shape.count` {{obj-c:class-meth}}`Shape.count` \
+         {{obj-c:meth}}`-[Shape count]` {{obj-c:meth}}`+[Shape count]` \
+         {{obj-c:obj}}`~+[Shape count]` {{obj-c:meth}}`+[Shape only]`\n"
+    );
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let (found, _) = last_links(&out);
+    let to: Vec<&str> = found
+        .iter()
+        .map(|l| l.split_once(" -> ").unwrap().1)
+        .collect();
+    assert_ne!(to[0], to[1]);
+    assert_eq!(to[2..], [to[0], to[1], to[1]], "{found:?}");
+
+    for (directive, places) in [
+        ("method} -[Shape count]", Ok("method")),
+        ("class-method} +[Shape count]", Ok("class-method")),
+        (
+            "method} +[Shape count]",
+            Err("obj-c:auto-method: \"+[Shape count]\" is a class-method, not a method"),
+        ),
+        (
+            "class-method} +[Shape drawIn:at:]",
+            Err("obj-c:auto-class-method: no item named \"+[Shape drawIn:at:]\""),
+        ),
+    ] {
+        let text = format!("```{{obj-c:auto-{directive}\n```\n");
+        let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+        let placed = targets(&out);
+        let problems: Vec<&str> = out.documents[0].1.iter().map(|d| &*d.message).collect();
+        match places {
+            Ok(kind) => {
+                assert_eq!(placed.len(), 1, "{placed:?}");
+                assert!(
+                    placed[0].starts_with(&format!("obj-c {kind} ")),
+                    "{placed:?}"
+                );
+                assert_eq!(problems, [""; 0], "{directive}");
+            }
+            Err(problem) => {
+                assert_eq!(placed, [""; 0], "{directive}");
+                assert_eq!(problems, [problem]);
+            }
+        }
+    }
+}
+
+/// All that is wrong with `out`.
+fn problems(out: &TestRun) -> Vec<&str> {
+    let own = out.documents.iter().flat_map(|(_, own)| own);
+    let all = own.chain(&out.project_diagnostics);
+    all.map(|d| &*d.message).collect()
+}
+
+/// Patterns take the names pages do, and a group has all items of a name.
+#[tokio::test]
+async fn patterns_of_methods() {
+    let (dir, _) = read("obj-c-patterns", &[("a.h", NAMES)]);
+    let draw = "method Shape.drawIn:at:";
+    let (counts, make) = ("method Shape.count", "class-method Shape.make");
+    let class_count = "class-method Shape.count";
+    let property = "property Shape.count";
+    for (pattern, places) in [
+        ("Shape.drawIn:at:", vec![draw]),
+        ("Shape::drawIn:at:", vec![draw]),
+        ("-[Shape drawIn:at:]", vec![draw]),
+        ("+[Shape count]", vec![property, class_count]),
+        ("-[Shape count]", vec![property, counts]),
+        ("+[Shape *]", vec![property, class_count, make]),
+        ("Shape::make", vec![make]),
+        ("Shape::count", vec![property, counts, class_count]),
+    ] {
+        let mut options = settings(&dir);
+        options["groups"] = json!({ "g": [pattern] });
+        let text = "```{obj-c:auto-group} g\n```\n";
+        let out = build(&dir.0, options.clone(), &[("a.md", text)]).await;
+        assert_eq!(problems(&out), [""; 0], "{pattern}");
+        let mut placed: Vec<String> = targets(&out)
+            .iter()
+            .map(|t| t.split(" -> ").next().unwrap().replacen("obj-c ", "", 1))
+            .collect();
+        placed.sort_unstable();
+        let mut places = places;
+        places.sort_unstable();
+        assert_eq!(placed, places, "{pattern}");
+
+        options["groups"] = json!({});
+        options["pages"] = json!({"root": "api", "exclude": [pattern]});
+        let out = build(&dir.0, options, &[("a.md", "Text.\n")]).await;
+        assert_eq!(problems(&out), [""; 0], "{pattern}");
+    }
+}
+
+/// A class and a protocol of one name are both in the group.
+#[tokio::test]
+async fn a_group_of_a_class_and_its_protocol() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/// P.
+/// \\ingroup g
+@protocol Shape
+@end
+/// C.
+/// \\ingroup g
+@interface Shape : NSObject
+/// \\ingroup counts
+- (int)count;
+/// \\ingroup counts
++ (int)count;
+@end
+";
+    let (dir, _) = read("obj-c-both-grouped", &[("a.h", header)]);
+    for (group, kinds) in [
+        ("g", ["protocol", "class"]),
+        ("counts", ["method", "class-method"]),
+    ] {
+        let text = format!("```{{obj-c:auto-group}} {group}\n:no-members:\n```\n");
+        let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+        let placed = targets(&out);
+        for kind in kinds {
+            let kind = format!("obj-c {kind} ");
+            let of = placed.iter().filter(|t| t.starts_with(&kind));
+            assert_eq!(of.count(), 1, "{kind}: {placed:?}");
+        }
+        assert_eq!(placed.len(), 2, "{placed:?}");
+    }
+}
+
+/// A property is named as its getter is, and a name of C++ is left as it is.
+#[tokio::test]
+async fn bracketed_properties() {
+    let header = "\
+#import <Foundation/Foundation.h>
+/// See -[Shape name], +[Shape colour] and -[Shape size].
+@interface Shape : NSObject
+@property int name;
+@property (class) int colour;
+@property int size;
+- (int)size;
+@end
+";
+    let (dir, _) = read("obj-c-properties", &[("a.h", header)]);
+    let text = format!(
+        "{ALL}{{obj-c:obj}}`-[Shape name]` {{obj-c:prop}}`-[Shape size]` \
+         {{obj-c:obj}}`-[Shape size]` {{obj-c:func}}`std::move`\n"
+    );
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let (last, problems) = last_links(&out);
+    assert_eq!(problems, [""; 0]);
+    let to = "#obj-c.Shape";
+    assert_eq!(
+        last,
+        [
+            format!("-[Shape name] -> {to}.name"),
+            format!("-[Shape size] -> {to}.size"),
+            format!("-[Shape size] -> {to}.size-method"),
+        ]
+    );
+    let all = links(&out.documents[0].0.children);
+    for (name, end) in [
+        ("-[Shape name]", "name"),
+        ("+[Shape colour]", "colour"),
+        ("-[Shape size]", "size-method"),
+    ] {
+        assert!(all.contains(&format!("{name} -> {to}.{end}")), "{all:?}");
+    }
+    let pending: Vec<&str> = out.documents[0]
+        .0
+        .descendants()
+        .filter_map(|n| match n {
+            Node::PendingReference(p) if p.role == "func" => Some(&*p.target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pending, ["std::move"]);
+}
+
+/// The members of a class, not of the protocol of its name.
+#[tokio::test]
+async fn a_group_in_the_comment_of_a_class() {
+    let group = "/// ```{obj-c:auto-group} g\n/// ```";
+    let header = format!(
+        "#import <Foundation/Foundation.h>\n{group}\n@interface Shape : NSObject\n\
+         /// \\ingroup g\n- (void)own;\n@end\n\
+         {group}\n@protocol Shape\n/// \\ingroup g\n- (void)theirs;\n@end\n"
+    );
+    let (dir, _) = read("obj-c-group-in-class", &[("a.h", &header)]);
+    for (kind, member) in [("class", "own"), ("protocol", "theirs")] {
+        let text = format!("```{{obj-c:auto-{kind}}} Shape\n```\n");
+        let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+        assert_eq!(problems(&out), [""; 0], "{kind}");
+        let placed = targets(&out);
+        assert_eq!(placed.len(), 2, "{placed:?}");
+        assert!(
+            placed
+                .iter()
+                .any(|t| t.contains(&format!("Shape.{member} "))),
+            "{placed:?}"
+        );
+    }
+}
+
 /// Doc comments name methods as code and as Doxygen do.
 #[tokio::test]
 async fn references_in_obj_c_comments() {

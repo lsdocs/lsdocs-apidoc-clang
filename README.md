@@ -48,7 +48,7 @@ another name for it.
 | `obj-c:ivar` | `obj-c:auto-ivar` | `obj-c:ivar` |
 
 A method is named by its class and its selector, colons included. These all name
-the same one, in roles, directives, settings and comments:
+the same one, in roles, directives, settings and comments (`\copydoc` takes the first two):
 
 ```markdown
 {obj-c:meth}`Shape.drawIn:at:`
@@ -56,8 +56,11 @@ the same one, in roles, directives, settings and comments:
 {obj-c:meth}`-[Shape drawIn:at:]`
 ```
 
-- If a class has both `+count` and `-count`, `obj-c:meth` leads to the one declared
-  first; the other two roles take one kind only.
+- If a class has both `+count` and `-count`, `+[Shape count]` and `-[Shape count]` say
+  which is meant. For `Shape.count`, `obj-c:meth` leads to the one declared first; the
+  other two roles take one kind only.
+- `-[Shape name]` is also the property `name` if there is no such method. In a pattern of
+  the settings it is both.
 - In comments, `-[Shape drawIn:at:]` is a link without a command. `\protocol`,
   `\category` and `\property` name what a comment documents, like `\class` and `\fn`.
 - Functions, enums and other C in such a header are items of `obj-c`, and roles of
@@ -327,8 +330,6 @@ goes for an item with `\private`, and for the text from `\internal` to
   (or the defaults) maps are documented: files with no extension cannot
   be, and an entry's `language` does not add unmapped ones (list such a
   file on its own, with a `language`).
-- A conversion function (`operator bool`) has no auto directive: its
-  name holds a space, which a directive's argument cannot.
 - A specialization a signature names (`Vec<bool>`) is found as it is
   written: `Vec<Id>` is not the documented `Vec<geo::Id>`, and leads to
   `Vec`, or to a `Vec<Id>` whose `Id` is another one.
