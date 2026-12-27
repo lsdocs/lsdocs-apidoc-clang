@@ -1282,6 +1282,9 @@ fn text_signature(text: String) -> Signature {
     }
 }
 
+/// The name of a file and its text.
+type NameAndText = (Rc<str>, Rc<str>);
+
 /// The files that hold comments besides the header that is read.
 struct Others {
     root: PathBuf,
@@ -1289,7 +1292,7 @@ struct Others {
     /// are: an include may name one in another case, or through a link.
     names: HashMap<PathBuf, String>,
     /// The names and texts of those read, by the path libclang gives.
-    read: RefCell<HashMap<PathBuf, (Rc<str>, Rc<str>)>>,
+    read: RefCell<HashMap<PathBuf, NameAndText>>,
 }
 
 impl Others {
@@ -1309,7 +1312,7 @@ impl Others {
     }
 
     /// The name and the text of `file`.
-    fn read(&self, file: &File) -> (Rc<str>, Rc<str>) {
+    fn read(&self, file: &File) -> NameAndText {
         let path = file.get_path();
         let mut read = self.read.borrow_mut();
         let known = read.entry(path.clone()).or_insert_with(|| {
