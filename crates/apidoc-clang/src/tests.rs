@@ -2,6 +2,7 @@
 
 //! These load libclang (10 or later), which must be installed.
 
+mod again;
 mod comments;
 mod deprecated;
 mod elsewhere;

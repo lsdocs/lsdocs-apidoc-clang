@@ -1288,27 +1288,33 @@ fn text_signature(text: String) -> Signature {
 /// Where an item is that a declaration gave.
 #[derive(Clone)]
 struct Declared {
+    lang: Lang,
+    kind: ItemKind,
     location: Option<Location>,
     path: Vec<String>,
     signature: Option<String>,
 }
 
 impl Declared {
-    fn of(item: &Item) -> Self {
+    fn of(item: &Item, lang: Lang) -> Self {
         let signature = item.signature.as_ref();
         Self {
+            lang,
+            kind: item.kind.clone(),
             location: item.location.clone(),
             path: item.path.clone(),
             signature: signature.and_then(|s| s.text.clone()),
         }
     }
 
-    /// The header's members among `headers` that hold it, and its place in
+    /// The members among those of `headers` that hold it, and its place in
     /// those.
     fn find<'i>(&self, headers: &'i mut [Item]) -> Option<(&'i mut Vec<Item>, usize)> {
-        let file = |i: &Item| i.location.as_ref().map(|l| l.file.clone());
-        let own = self.location.as_ref().map(|l| l.file.clone());
-        let mut headers = headers.iter_mut().filter(|h| file(h) == own);
+        let file = self.location.as_ref().map(|l| &l.file);
+        let mut headers = headers.iter_mut().filter(|h| {
+            h.domain.as_deref() == Some(self.lang.domain())
+                && h.location.as_ref().map(|l| &l.file) == file
+        });
         headers.find_map(|h| self.find_in(&mut h.members))
     }
 
@@ -1327,70 +1333,165 @@ impl Declared {
         let skipped = usize::from(!item.overloads.is_empty());
         let on_line = item.declarations().enumerate().skip(skipped);
         let on_line: Vec<_> = on_line
-            .filter(|(_, d)| d.location == self.location)
+            .filter(|(_, d)| d.location == self.location && d.kind == self.kind)
             .collect();
         let text = |d: &Item| d.signature.as_ref().and_then(|s| s.text.clone());
         let same = on_line.iter().find(|(_, d)| text(d) == self.signature);
-        same.or(on_line.first()).map(|(at, _)| *at)
+        // Its signature may have changed since.
+        let only = on_line.first().filter(|_| on_line.len() == 1);
+        same.or(only).map(|(at, _)| *at)
     }
 
-    /// The declaration itself among `headers`.
-    fn find_mut<'i>(&self, headers: &'i mut [Item]) -> Option<&'i mut Item> {
+    /// Its item among `headers`, and which of that's declarations it is.
+    fn find_mut<'i>(&self, headers: &'i mut [Item]) -> Option<(&'i mut Item, usize)> {
         let (items, at) = self.find(headers)?;
         let item = &mut items[at];
-        match self.declaration(item)? {
-            0 => Some(item),
-            nth => item.overloads.get_mut(nth - 1),
-        }
+        let nth = self.declaration(item)?;
+        Some((item, nth))
     }
+
+    fn take(&self, headers: &mut [Item]) -> Option<(Item, usize)> {
+        let (items, at) = self.find(headers)?;
+        Some((items.remove(at), at))
+    }
+}
+
+/// The namespace or type of the domain of `lang` at `path` in `headers`: the
+/// one in `file` if there are several.
+fn scope_at<'i>(
+    headers: &'i mut [Item],
+    lang: Lang,
+    path: &[String],
+    file: Option<&str>,
+) -> Option<&'i mut Item> {
+    fn within<'i>(items: &'i mut [Item], path: &[String]) -> Option<&'i mut Item> {
+        for item in items {
+            if item.path == path && !item.kind.is_callable() {
+                return Some(item);
+            }
+            if path.starts_with(&item.path)
+                && let Some(found) = within(&mut item.members, path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let is_own = |h: &Item| h.location.as_ref().map(|l| l.file.as_str()) == file;
+    let mut headers: Vec<&mut Item> = headers
+        .iter_mut()
+        .filter(|h| h.domain.as_deref() == Some(lang.domain()))
+        .collect();
+    headers.sort_by_key(|h| !is_own(h));
+    let mut headers = headers.into_iter();
+    headers.find_map(|h| within(&mut h.members, path))
+}
+
+/// A record that is only declared.
+struct Opaque {
+    declared: Declared,
+    /// Whether its comment says something.
+    says: bool,
 }
 
 /// What later headers say of what an earlier one declares: an item is what
 /// its first declaration gives.
 #[derive(Default)]
 struct Again {
-    /// The items without a comment, by USR.
+    /// The items without a comment of their own, by USR.
     lacking: RefCell<HashMap<String, Declared>>,
     /// The comments of later declarations of those, and whether they make
     /// the item private.
     comments: RefCell<Vec<(Declared, Option<Doc>, bool)>>,
     /// The records only declared so far, by USR.
-    opaque: RefCell<HashMap<String, Declared>>,
+    opaque: RefCell<HashMap<String, Opaque>>,
     /// Those, with the definition a later header has.
     defined: RefCell<Vec<(Declared, Declared)>>,
+    /// The records defined outside their scopes (`struct A::B {}`).
+    outside: RefCell<Vec<Declared>>,
 }
 
 impl Again {
     /// Puts it into the items of `headers`.
     fn settle(self, headers: &mut [Item]) {
         for (declared, doc, private) in self.comments.into_inner() {
-            let Some(item) = declared.find_mut(headers) else {
+            let Some((item, nth)) = declared.find_mut(headers) else {
                 continue;
             };
-            if item.docs.is_none()
-                && let Some(doc) = doc
-            {
-                doc.set(item);
+            let one = match nth {
+                0 => &mut *item,
+                nth => &mut item.overloads[nth - 1],
+            };
+            // What it has now is inherited.
+            if let Some(doc) = doc {
+                doc.set(one);
             }
             if private {
+                one.visibility = Visibility::Private;
+            }
+            // A set of overloads is as public as the most public one.
+            let is_private = |i: &Item| i.visibility == Visibility::Private;
+            if private && item.overloads.iter().all(is_private) {
                 item.visibility = Visibility::Private;
             }
         }
-        for (declared, definition) in self.defined.into_inner() {
-            let Some(mut opaque) = declared.find(headers).map(|(items, at)| items.remove(at))
-            else {
-                continue;
-            };
-            let Some(item) = definition.find_mut(headers) else {
-                continue;
-            };
-            if item.docs.is_none() {
-                take_docs(item, &mut opaque);
-                if opaque.visibility == Visibility::Private {
-                    item.visibility = Visibility::Private;
-                }
+        // Where the declarations were of those defined.
+        let mut places = HashMap::new();
+        for (opaque, definition) in self.defined.into_inner() {
+            if let Some(at) = Self::define(&opaque, &definition, headers) {
+                places.insert(definition.path, (opaque.location, at));
             }
         }
+        for declared in self.outside.into_inner() {
+            let Some((_, scope)) = declared.path.split_last() else {
+                continue;
+            };
+            let (location, at) = match places.remove(&declared.path) {
+                Some((location, at)) => (location, Some(at)),
+                None => (declared.location.clone(), None),
+            };
+            let file = location.as_ref().map(|l| l.file.as_str());
+            let is_free = scope_at(headers, declared.lang, scope, file).is_some_and(|scope| {
+                let mut members = scope.members.iter();
+                !members.any(|m| m.path == declared.path && m.kind == declared.kind)
+            });
+            if is_free
+                && let Some((item, _)) = declared.take(headers)
+                && let Some(scope) = scope_at(headers, declared.lang, scope, file)
+            {
+                let end = scope.members.len();
+                scope.members.insert(at.map_or(end, |at| at.min(end)), item);
+            }
+        }
+    }
+
+    /// Has the item of `definition` in place of that of `opaque`, unless
+    /// only the definition is hidden. Gives where that was.
+    fn define(opaque: &Declared, definition: &Declared, headers: &mut [Item]) -> Option<usize> {
+        let is_private = |found: Option<(&mut Item, usize)>| {
+            found.map(|(item, _)| item.visibility == Visibility::Private)
+        };
+        let was_hidden = is_private(opaque.find_mut(headers))?;
+        let is_hidden = is_private(definition.find_mut(headers))?;
+        if is_hidden && !was_hidden {
+            definition.take(headers);
+            return None;
+        }
+        let (mut known, at) = opaque.take(headers)?;
+        let (item, _) = definition.find_mut(headers)?;
+        if item.docs.is_none() {
+            take_docs(item, &mut known);
+            if was_hidden {
+                item.visibility = Visibility::Private;
+            }
+        }
+        for group in known.groups {
+            if !item.groups.contains(&group) {
+                item.groups.push(group);
+            }
+        }
+        item.deprecated = item.deprecated.take().or(known.deprecated);
+        Some(at)
     }
 }
 
@@ -1997,8 +2098,8 @@ impl Walker<'_> {
 
     /// Whether `entity` declares what `declared` does, of the same USR.
     /// Function templates that differ in a concept can have one, and so can
-    /// functions with an `auto` parameter: those are the same if they are
-    /// written so.
+    /// functions with an `auto` parameter: with a concept, those are the
+    /// same if they are written so.
     fn is_same(&self, entity: &Entity, declared: &Declared) -> bool {
         let is_function = matches!(
             entity.get_kind(),
@@ -2009,14 +2110,14 @@ impl Walker<'_> {
             _ if is_function => entity.get_range().is_some(),
             _ => true,
         };
-        let words = |text: Option<String>| {
-            let text = text.unwrap_or_default();
-            text.split_whitespace().collect::<String>()
-        };
-        is_sure || {
-            let signature = self.signature(entity, Stop::Function);
-            words(signature.and_then(|s| s.text)) == words(declared.signature.clone())
+        if is_sure {
+            return true;
         }
+        let signature = self.signature(entity, Stop::Function);
+        let text = signature.and_then(|s| s.text).unwrap_or_default();
+        let known = declared.signature.as_deref().unwrap_or_default();
+        let has_none = |text: &str| !text::may_have_concept(text);
+        without_spaces(&text) == without_spaces(known) || has_none(&text) && has_none(known)
     }
 
     /// Whether the entity was documented already (a redeclaration). If that
@@ -2029,12 +2130,19 @@ impl Walker<'_> {
             return false;
         }
         let known = self.again.lacking.borrow().get(&usr.0).cloned();
+        let line = entity.get_location().map(|l| l.get_file_location().line);
         if let Some(declared) = known
+            && !line.is_some_and(|l| self.marks.hides(l))
             && self.raw_comment(entity).is_some()
             && self.is_same(entity, &declared)
         {
-            self.again.lacking.borrow_mut().remove(&usr.0);
+            // It may be that of another item, or of none.
             let mut doc = self.comment(entity);
+            let private = self.is_private(entity);
+            if doc.is_none() && !private {
+                return true;
+            }
+            self.again.lacking.borrow_mut().remove(&usr.0);
             if let Some(doc) = &mut doc
                 && doc.file.is_none()
                 && declared
@@ -2044,7 +2152,6 @@ impl Walker<'_> {
             {
                 doc.file = Some(self.shown.to_owned());
             }
-            let private = self.is_private(entity);
             self.again
                 .comments
                 .borrow_mut()
@@ -2101,11 +2208,11 @@ impl Walker<'_> {
         }
         item.groups = line.map(|l| self.marks.groups(l)).unwrap_or_default();
         if item.docs.is_none()
-            && self.raw_comment(entity).is_none()
+            && !self.is_private(entity)
             && let Some(usr) = entity.get_usr()
         {
             let mut lacking = self.again.lacking.borrow_mut();
-            lacking.insert(usr.0, Declared::of(&item));
+            lacking.insert(usr.0, Declared::of(&item, self.lang));
         }
         item
     }
@@ -2115,10 +2222,17 @@ impl Walker<'_> {
     fn record(&mut self, entity: &Entity, path: &[String], name: Option<&str>) -> Option<Item> {
         let specialization = entity.get_template().is_some()
             || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization;
-        if specialization && !self.says(entity) {
+        let usr = entity.get_usr().map(|usr| usr.0);
+        let is_opaque = |usr: &String| self.again.opaque.borrow().contains_key(usr);
+        if specialization && !self.says(entity) && !usr.as_ref().is_some_and(is_opaque) {
             return None;
         }
         if !entity.is_definition() {
+            // It may say more of what is documented.
+            if usr.as_ref().is_some_and(|usr| self.seen.contains(usr)) {
+                self.seen(entity);
+                return None;
+            }
             // A declaration: documented if it is all there is (an opaque
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
@@ -2140,13 +2254,24 @@ impl Walker<'_> {
         if !specialization {
             full.push(name.map(str::to_owned).or_else(|| entity.get_name())?);
         }
-        let usr = entity.get_usr().map(|usr| usr.0);
-        let mut declared = None;
+        // `struct A::B {}` is not where it is written.
+        let mut is_outside = false;
+        if !specialization && entity.get_semantic_parent() != entity.get_lexical_parent() {
+            let own = path_of(entity);
+            is_outside = own.len() > full.len();
+            if is_outside {
+                full = own;
+            }
+        }
+        let mut opaque = None;
         if self.seen(entity) {
             // An earlier header only declares it.
-            let opaque = usr.as_ref().filter(|_| entity.is_definition());
-            declared = opaque.and_then(|usr| self.again.opaque.borrow_mut().remove(usr));
-            declared.as_ref()?;
+            let mut all = self.again.opaque.borrow_mut();
+            let usr = usr.as_ref()?;
+            if all.get(usr)?.declared.lang != self.lang {
+                return None;
+            }
+            opaque = all.remove(usr);
         }
         let kind = match entity.get_kind() {
             EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization => {
@@ -2171,13 +2296,25 @@ impl Walker<'_> {
             self.scoped(entity, &full);
             item.members = self.members(entity, &full, true);
             ungroup(&mut item.members, &item.groups);
-            if let Some(declared) = declared {
-                let both = (declared, Declared::of(&item));
+            let declared = Declared::of(&item, self.lang);
+            if let Some(opaque) = opaque {
+                if opaque.says
+                    && let Some(usr) = &usr
+                {
+                    self.again.lacking.borrow_mut().remove(usr);
+                }
+                let both = (opaque.declared, declared.clone());
                 self.again.defined.borrow_mut().push(both);
             }
+            if is_outside {
+                self.again.outside.borrow_mut().push(declared);
+            }
         } else if let Some(usr) = usr {
-            let mut opaque = self.again.opaque.borrow_mut();
-            opaque.insert(usr, Declared::of(&item));
+            let opaque = Opaque {
+                declared: Declared::of(&item, self.lang),
+                says: item.docs.is_some() || self.is_private(entity),
+            };
+            self.again.opaque.borrow_mut().insert(usr, opaque);
         }
         Some(item)
     }
@@ -2699,6 +2836,11 @@ fn take_docs(into: &mut Item, from: &mut Item) {
     into.docs = from.docs.take();
     into.docs_nodes = std::mem::take(&mut from.docs_nodes);
     into.docs_map = std::mem::take(&mut from.docs_map);
+}
+
+/// `text` without white space.
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// Whether a record or enum has no name of its own: anonymous, or named

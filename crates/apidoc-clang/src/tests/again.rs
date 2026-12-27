@@ -1,0 +1,272 @@
+//! What a later header says of what an earlier one declares.
+
+use super::*;
+
+/// What is found in `headers`, in this order.
+fn read(name: &str, headers: &[(&str, &str)]) -> Extracted {
+    let dir = Headers::new(&format!("again-{name}"), headers);
+    let paths: Vec<&str> = headers.iter().map(|(file, _)| *file).collect();
+    let found = dir.extract(json!({"paths": paths, "args": ["-std=c++20"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    found
+}
+
+fn docs(found: &Extracted, name: &str) -> String {
+    find(&found.items, name).docs.clone().unwrap_or_default()
+}
+
+/// `name: docs` for each overload of `name`.
+fn overloads(found: &Extracted, name: &str) -> Vec<String> {
+    let item = find(&found.items, name);
+    let each = item.overloads.iter();
+    each.map(|o| o.docs.clone().unwrap_or_default()).collect()
+}
+
+/// The paths of all items, headers aside.
+fn paths(found: &Extracted) -> Vec<String> {
+    let all = found.items.iter().flat_map(|h| h.members.iter());
+    let all = all.flat_map(Item::walk);
+    all.map(|i| i.path.join("::")).collect()
+}
+
+#[test]
+fn a_definition_with_a_qualified_name_is_in_its_scope() {
+    let a = "\
+class A { public:
+  /** Impl. */
+  struct Impl;
+  int last;
+private:
+  struct Own;
+};
+namespace ns {
+/** N. */
+struct N;
+struct Bare;
+void after();
+}
+";
+    let b = "\
+#include \"a.hpp\"
+struct A::Impl { int x; };
+struct A::Own { int z; };
+struct ns::N { int y; };
+struct ns::Bare { int b; };
+";
+    let found = read("qualified", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(
+        paths(&found),
+        [
+            "A",
+            "A::Impl",
+            "A::Impl::x",
+            "A::last",
+            "A::Own",
+            "A::Own::z",
+            "ns",
+            "ns::N",
+            "ns::N::y",
+            "ns::after",
+            "ns::Bare",
+            "ns::Bare::b"
+        ]
+    );
+    assert_eq!(docs(&found, "A::Impl"), "Impl.");
+    assert_eq!(docs(&found, "ns::N"), "N.");
+    let own = find(&found.items, "A::Own");
+    assert_eq!(own.visibility, Visibility::Private);
+}
+
+#[test]
+fn an_opaque_type_stays_if_its_definition_is_hidden() {
+    let a = "/** Handle. */\nstruct H;\n/** Other. */\nstruct I;\n";
+    let b = "\
+/// \\cond
+struct H { int x; };
+/// \\endcond
+/** \\private */
+struct I { int x; };
+";
+    let found = read("hidden", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(paths(&found), ["H", "I"]);
+    for (name, text) in [("H", "Handle."), ("I", "Other.")] {
+        assert_eq!(docs(&found, name), text);
+        assert_eq!(find(&found.items, name).visibility, Visibility::Public);
+    }
+}
+
+#[test]
+fn an_opaque_type_stays_in_its_domain() {
+    let a = "/** Handle. */\nstruct handle;\nint use(struct handle *h);\n";
+    let b = "struct handle { int x; };\n";
+    let dir = Headers::new("again-domains", &[("a.h", a), ("b.hpp", b)]);
+    let found = dir.extract(json!({"paths": ["a.h", "b.hpp"]}));
+    assert_eq!(domain_of(&found, "a.h"), "c");
+    let names: Vec<&str> = found.items[0].members.iter().map(Item::name).collect();
+    assert_eq!(names, ["handle", "use"]);
+}
+
+#[test]
+fn a_definition_keeps_what_its_declaration_says() {
+    let a = "\
+/** \\defgroup g G
+ * @{ */
+/** A. */
+struct A;
+/** @} */
+/** E. */
+struct [[deprecated(\"old\")]] E;
+/** Of int. */
+template <class T> struct V;
+template <class T> struct V {};
+/** Of int. */
+template <> struct V<int>;
+";
+    let b = "\
+struct A { int x; };
+struct E { int x; };
+template <class T> struct V;
+template <> struct V<int> { int b; };
+";
+    let found = read("keeps", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(find(&found.items, "A").groups, ["g"]);
+    assert_eq!(find(&found.items, "A").members.len(), 1);
+    assert_eq!(find(&found.items, "E").deprecated.as_deref(), Some("old"));
+    let of_int = find(&found.items, "V<int>");
+    assert_eq!(of_int.docs.as_deref(), Some("Of int."));
+    assert_eq!(of_int.members.len(), 1);
+}
+
+#[test]
+fn a_comment_of_its_own_comes_before_an_inherited_one() {
+    let a = "\
+struct B { /** Base. */ virtual void f(); /** Base. */ virtual void g(); };
+struct D : B { void f() override; void g() override; };
+";
+    let b = "\
+#include \"a.hpp\"
+/** Own f. */
+inline void D::f() {}
+/** \\fn void D::g()
+ * Own g. */
+inline void D::g() {}
+";
+    let found = read("inherited", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(docs(&found, "D::f"), "Own f.");
+    assert_eq!(docs(&found, "D::g"), "Own g.");
+}
+
+#[test]
+fn what_is_hidden_says_nothing() {
+    let a = "void f();\nstruct S { int x; };\n";
+    let b = "\
+/// \\cond
+int z3;
+/** Secret notes. */
+void f();
+/** Secret notes. */
+struct S;
+int z4;
+/// \\endcond
+";
+    let c = "/** Public f. */\nvoid f();\n/** Public S. */\nstruct S;\n";
+    let found = read("cond", &[("a.hpp", a), ("b.hpp", b), ("c.hpp", c)]);
+    assert_eq!(docs(&found, "f"), "Public f.");
+    assert_eq!(docs(&found, "S"), "Public S.");
+}
+
+#[test]
+fn a_comment_that_is_of_no_item_does_not_count() {
+    let not_own = [
+        "/** @{ */\nvoid k();\n/** @} */\n",
+        "/** \\name Functions */\nvoid k();\n",
+        "/** \\file\n * A file. */\nvoid k();\n",
+        "/// \\cond\nint z;\n/// \\endcond\nvoid k();\n",
+        "/** \\fn void other()\n * Other. */\nvoid k();\nvoid other();\n",
+    ];
+    for (i, header) in not_own.into_iter().enumerate() {
+        let last = "/** Public k. */\nvoid k();\n";
+        let found = read(&format!("own-{i}"), &[("a.hpp", header), ("c.hpp", last)]);
+        assert_eq!(docs(&found, "k"), "Public k.", "{header}");
+        let headers = [("a.hpp", "void k();\n"), ("b.hpp", header), ("c.hpp", last)];
+        let found = read(&format!("middle-{i}"), &headers);
+        assert_eq!(docs(&found, "k"), "Public k.", "{header}");
+    }
+}
+
+#[test]
+fn the_first_comment_of_an_opaque_type_wins() {
+    let a = "/** First. */\nstruct A;\n/** \\private */\nstruct P;\n";
+    let b = "struct A { int x; };\nstruct P { int x; };\n";
+    let c = "/** Third. */\nstruct A;\n/** Third. */\nstruct P;\n";
+    let found = read("first", &[("a.hpp", a), ("b.hpp", b), ("c.hpp", c)]);
+    assert_eq!(docs(&found, "A"), "First.");
+    let private = find(&found.items, "P");
+    assert_eq!(private.visibility, Visibility::Private);
+}
+
+#[test]
+fn a_header_may_include_the_definition() {
+    let a = "struct Shape { int x; };\ntemplate <class T> struct Box { T x; };\n";
+    let b = "\
+#include \"a.hpp\"
+/** A shape. */
+struct Shape;
+/** A box. */
+template <class T> struct Box;
+";
+    let found = read("included", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(paths(&found), ["Shape", "Shape::x", "Box", "Box::x"]);
+    assert_eq!(docs(&found, "Shape"), "A shape.");
+    assert_eq!(docs(&found, "Box"), "A box.");
+}
+
+#[test]
+fn templates_may_be_written_in_another_way() {
+    let a = "\
+template <class T> T most(T a, T b);
+struct S { template <class T> void m(T x); };
+template <class T> struct V { template <class U> void n(U x); };
+void g(auto x);
+";
+    let b = "\
+#include \"a.hpp\"
+/** Most. */
+template <typename U> inline U most(U x, U y);
+/** M. */
+template <class T> void S::m(T y) {}
+/** N. */
+template <class T> template <class U> void V<T>::n(U y) {}
+/** G. */
+void g(const auto y);
+/** G. */
+void g(auto y);
+";
+    let found = read("templates", &[("a.hpp", a), ("b.hpp", b)]);
+    assert_eq!(docs(&found, "most"), "Most.");
+    assert_eq!(docs(&found, "S::m"), "M.");
+    assert_eq!(docs(&found, "V::n"), "N.");
+    assert_eq!(docs(&found, "g"), "G.");
+}
+
+#[test]
+fn several_on_one_line() {
+    let a = "\
+struct stat { int a; }; int stat(const char *p);
+void g(int); void g(char);
+";
+    let b = "\
+/** Function. */
+int stat(const char *p);
+/** \\private */
+void g(int);
+/** \\private */
+void g(char);
+";
+    let found = read("line", &[("a.hpp", a), ("b.hpp", b)]);
+    let members = &found.items[0].members;
+    let of: Vec<_> = members.iter().map(|i| i.docs.as_deref()).collect();
+    assert_eq!(of, [None, Some("Function."), None]);
+    assert_eq!(overloads(&found, "g"), ["", ""]);
+    assert_eq!(members[2].visibility, Visibility::Private);
+}

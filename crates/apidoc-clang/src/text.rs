@@ -944,6 +944,75 @@ pub(crate) fn split_top(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether a concept may constrain the function declared by `text`: it has a
+/// `requires`, an `auto` after a name, or a template parameter that starts
+/// with none of the words for types.
+pub(crate) fn may_have_concept(text: &str) -> bool {
+    let words: Vec<(usize, &str)> = text
+        .split(|c| !is_letter(c))
+        .filter(|w| !w.is_empty())
+        .map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w))
+        .collect();
+    words.iter().enumerate().any(|(i, &(at, word))| {
+        let after = text[at + word.len()..].trim_start();
+        match word {
+            "requires" => true,
+            "auto" => {
+                let before = text[..at].trim_end();
+                let last = i.checked_sub(1).map(|i| words[i]);
+                before.ends_with('>')
+                    || last.is_some_and(|(at, w)| {
+                        at + w.len() == before.len()
+                            && !matches!(
+                                w,
+                                "const"
+                                    | "volatile"
+                                    | "static"
+                                    | "inline"
+                                    | "constexpr"
+                                    | "consteval"
+                                    | "extern"
+                                    | "virtual"
+                                    | "friend"
+                                    | "explicit"
+                                    | "register"
+                                    | "operator"
+                            )
+                    })
+            }
+            "template" if after.starts_with('<') => {
+                let mut depth = 0i32;
+                let end = after.find(|c| {
+                    depth += match c {
+                        '<' | '(' => 1,
+                        '>' | ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                });
+                let parameters = split_top(&after[1..end.unwrap_or(after.len())]);
+                parameters.iter().any(|p| {
+                    let first = p.split(|c| !is_letter(c)).next().unwrap_or_default();
+                    !matches!(
+                        first,
+                        "class"
+                            | "typename"
+                            | "template"
+                            | "int"
+                            | "unsigned"
+                            | "bool"
+                            | "long"
+                            | "char"
+                            | "auto"
+                            | "size_t"
+                    )
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
 /// A macro definition as `#define NAME(args) body`, a long body cut.
 pub(crate) fn macro_definition(entity: &Entity) -> Option<String> {
     let tokens = entity.get_range()?.tokenize();
