@@ -2195,3 +2195,37 @@ void g(void);
     let g = find(&found.items, "g").docs.clone().unwrap();
     assert_eq!(g, "What @discussion means.");
 }
+
+/// The getter of a property is a method, named as the property.
+#[tokio::test]
+async fn a_role_of_methods_finds_the_property_of_a_getter() {
+    let header = "\
+#import <Foundation/Foundation.h>
+@interface Shape : NSObject
+@property int side;
+@property (class) Shape *shared;
+@property int count;
+- (int)count;
+@end
+";
+    let (dir, _) = read("obj-c-getters", &[("a.h", header)]);
+    let roles = [
+        "{obj-c:meth}`-[Shape side]`",
+        "{obj-c:instance-meth}`-[Shape side]`",
+        "{obj-c:meth}`+[Shape shared]`",
+        "{obj-c:class-meth}`+[Shape shared]`",
+    ];
+    let text = format!("{ALL}{}\n", roles.join(" "));
+    let out = build(&dir.0, settings(&dir), &[("a.md", &text)]).await;
+    let (found, problems) = last_links(&out);
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(
+        found,
+        [
+            "-[Shape side] -> #obj-c.Shape.side",
+            "-[Shape side] -> #obj-c.Shape.side",
+            "+[Shape shared] -> #obj-c.Shape.shared",
+            "+[Shape shared] -> #obj-c.Shape.shared",
+        ]
+    );
+}
