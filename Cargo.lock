@@ -547,7 +547,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "lsdocs-apidoc"
 version = "0.1.0"
-source = "git+https://github.com/lsdocs/lsdocs-apidoc?branch=main#43fb92ac07cefe20e97f4a368ef82b88a2d2df9d"
+source = "git+https://github.com/lsdocs/lsdocs-apidoc?branch=main#ec994c2bb7ff0292607e5b45232794cc18b67e75"
 dependencies = [
  "serde",
 ]
@@ -571,7 +571,7 @@ dependencies = [
 [[package]]
 name = "lsdocs-apidoc-plugin"
 version = "0.1.0"
-source = "git+https://github.com/lsdocs/lsdocs-apidoc?branch=main#43fb92ac07cefe20e97f4a368ef82b88a2d2df9d"
+source = "git+https://github.com/lsdocs/lsdocs-apidoc?branch=main#ec994c2bb7ff0292607e5b45232794cc18b67e75"
 dependencies = [
  "lsdocs-apidoc",
  "lsdocs-plugin-sdk",
@@ -651,7 +651,7 @@ dependencies = [
 [[package]]
 name = "lsdocs-protocol"
 version = "0.1.0"
-source = "git+https://github.com/lsdocs/lsdocs-protocol?branch=main#a57a5e9df5a57d39992b416f579e9e6811c7b592"
+source = "git+https://github.com/lsdocs/lsdocs-protocol?branch=main#5697cbaa6e34bdfd2bea8db2cdb79a32a303a21d"
 dependencies = [
  "lsdocs-doctree",
  "rmp-serde",

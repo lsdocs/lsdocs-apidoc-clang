@@ -93,3 +93,133 @@ inline void S::m(C2 auto x) {}
     assert_eq!(find(&found.items, "a").docs, None);
     assert_eq!(find(&found.items, "S::m").docs, None);
 }
+
+/// The files the comment of `name` and the item itself are in, and where the
+/// comment starts.
+fn places(found: &Extracted, name: &str) -> (String, String, usize) {
+    let item = find(&found.items, name);
+    let own = item.location.as_ref().unwrap().file.clone();
+    let from = item.file_of_docs().unwrap().to_owned();
+    let at = item.docs_map.first().unwrap_or_else(|| panic!("{name}"));
+    (own, from, at.source[0] as usize)
+}
+
+#[tokio::test]
+async fn an_inherited_comment_is_where_it_is_written() {
+    let base = "\
+// ü
+/** B. */
+struct Base {
+  /** Runs. */\r
+  virtual void run();
+  /** Here. */
+  virtual void own();
+};
+";
+    let other = "struct Outer { /** Outside. */ virtual void go(); };\n";
+    let header = "\
+#include \"base.hpp\"
+#include \"outer.hpp\"
+/** D. */
+struct Derived : Base, Outer { void run() override; void go() override; };
+struct Same { /** S. */ virtual void s(); };
+struct Again : Same { void s() override; };
+";
+    let dir = Headers::new(
+        "comments-files",
+        &[
+            ("inc/base.hpp", base),
+            ("ext/outer.hpp", other),
+            ("a.hpp", header),
+        ],
+    );
+    let include = format!("-I{}", dir.0.join("ext").display());
+    let settings = json!({"paths": ["inc", "a.hpp"], "args": [include]});
+    let found = dir.extract(settings.clone());
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let at = |source: &str, text: &str| source.find(text).unwrap();
+    let a = "a.hpp".to_owned();
+    assert_eq!(
+        places(&found, "Derived::run"),
+        (a.clone(), "inc/base.hpp".to_owned(), at(base, "Runs."))
+    );
+    // Of a header that is not documented too.
+    assert_eq!(
+        places(&found, "Derived::go"),
+        (a.clone(), "ext/outer.hpp".to_owned(), at(other, "Outside."))
+    );
+    assert_eq!(
+        places(&found, "Again::s"),
+        (a.clone(), a.clone(), at(header, "S."))
+    );
+    assert_eq!(find(&found.items, "Again::s").docs_file, None);
+
+    // Two files with the same comment at the same place.
+    let one = "//              \nstruct X     { /** F. */ virtual void f(); };\n";
+    let two = "#include \"x.hpp\"\nstruct Y : X { /** F. */ int y; void f() override; };\n";
+    assert_eq!(at(one, "F."), at(two, "F."));
+    let same = Headers::new("comments-same", &[("x.hpp", one), ("y.hpp", two)]);
+    let both = same.extract(json!({"paths": ["x.hpp", "y.hpp"]}));
+    assert_eq!(places(&both, "Y::f").1, "x.hpp");
+
+    let page = "```{cpp:auto-function} Derived::run\n```\n";
+    let out = build(&dir.0, settings, &[("a.md", page)]).await;
+    let page = &out.documents[0].0;
+    assert_eq!(page.sources.len(), 1, "{page:?}");
+    assert!(page.sources[0].ends_with("/inc/base.hpp"), "{page:?}");
+    let placed = page.children[0].children();
+    let start = placed.iter().find_map(|node| match node {
+        Node::Paragraph(p) => p.span.filter(|s| s.source == Some(0)),
+        _ => None,
+    });
+    assert!(base[start.unwrap().start as usize..].starts_with("Runs."));
+}
+
+#[test]
+fn a_comment_of_another_header_is_where_it_is_written() {
+    let first = "\
+namespace geo { void draw(); void fill(); }
+";
+    let second = "\
+/** Shapes. */
+namespace geo { void other(); }
+/** \\fn void geo::draw()
+ * Draws. */
+";
+    let dir = Headers::new("comments-elsewhere", &[("a.hpp", first), ("b.hpp", second)]);
+    let found = dir.extract(json!({"paths": ["a.hpp", "b.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let (own, from, at) = places(&found, "geo::draw");
+    assert_eq!((own.as_str(), from.as_str()), ("a.hpp", "b.hpp"));
+    assert!(second[at..].starts_with("Draws."));
+    let (own, from, at) = places(&found, "geo");
+    assert_eq!((own.as_str(), from.as_str()), ("a.hpp", "b.hpp"));
+    assert!(second[at..].starts_with("Shapes."));
+
+    let base = "\
+@interface Base
+/// Draws.
+- (void)draw;
+@end
+@interface Base (More)
+@end
+";
+    let shape = "\
+#import \"base.h\"
+@interface Shape : Base
+- (void)draw;
+@end
+/// More of it.
+@interface Base (More)
+@end
+";
+    let dir = Headers::new("comments-objc", &[("base.h", base), ("shape.h", shape)]);
+    let settings = json!({"paths": ["base.h", "shape.h"], "extensions": {"h": "obj-c"}});
+    let found = dir.extract(settings);
+    let (own, from, at) = places(&found, "Shape::draw");
+    assert_eq!((own.as_str(), from.as_str()), ("shape.h", "base.h"));
+    assert!(base[at..].starts_with("Draws."));
+    let (own, from, at) = places(&found, "Base(More)");
+    assert_eq!((own.as_str(), from.as_str()), ("base.h", "shape.h"));
+    assert!(shape[at..].starts_with("More of it."));
+}

@@ -316,9 +316,6 @@ goes for an item with `\private`, and for the text from `\internal` to
 
 ## Known limitations
 
-- Problems lsdocs finds in doc comments point into the header, except
-  in a comment inherited from a method overridden in another file: those
-  are reported without a place.
 - Overloads are one item, with the signature and the comment of each: a
   link goes to them all.
 - A header held by several entries is named by the outermost one, and

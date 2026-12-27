@@ -50,11 +50,14 @@ fn a_comment_documents_what_it_names() {
     assert_eq!(docs(items, "MAX"), "The greater.");
     assert_eq!(docs(items, "opaque"), "Hidden inside.");
     assert_eq!(docs(items, "ns"), "All of it.");
-    // Where it is, if that is the item's file.
+    // Where it is, in the item's file or another.
     let source = std::fs::read_to_string(dir.0.join("a.hpp")).unwrap();
     let add = find(items, "ns::add").docs_map[0].source[0] as usize;
     assert_eq!(add, source.find("Adds.").unwrap());
-    assert!(find(items, "ns").docs_map.is_empty());
+    let ns = find(items, "ns");
+    assert_eq!(ns.location.as_ref().unwrap().file, "./a.hpp");
+    assert_eq!(ns.docs_file.as_deref(), Some("./b.hpp"));
+    assert_eq!(ns.docs_map[0].source[0], 21);
 }
 
 #[test]
