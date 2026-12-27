@@ -490,13 +490,13 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut names = HashMap::new();
     for header in &headers {
         names
-            .entry(plain(&header.full))
+            .entry(real(&header.full))
             .or_insert_with(|| header.shown.clone());
     }
     let others = Others {
         root: plain(root),
         names,
-        texts: RefCell::default(),
+        read: RefCell::default(),
     };
     for (done, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
@@ -840,6 +840,12 @@ fn labels_in(nodes: &mut [RecordedNode], labels: &BTreeSet<String>) {
             "ref".clone_into(role);
         }
     }
+}
+
+/// `path` without links, in the case it has on disk; as it is if it is not
+/// there.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| plain(path))
 }
 
 /// `path` without `.` and `..`, which need not be there.
@@ -1279,20 +1285,21 @@ fn text_signature(text: String) -> Signature {
 /// The files that hold comments besides the header that is read.
 struct Others {
     root: PathBuf,
-    /// The names of the headers that are documented.
+    /// The names of the headers that are documented, by where they really
+    /// are: an include may name one in another case, or through a link.
     names: HashMap<PathBuf, String>,
-    /// The texts of those read.
-    texts: RefCell<HashMap<PathBuf, Rc<str>>>,
+    /// The names and texts of those read, by the path libclang gives.
+    read: RefCell<HashMap<PathBuf, (Rc<str>, Rc<str>)>>,
 }
 
 impl Others {
     /// The name of `file`: a header's own, or else its path, from the
     /// project directory if it is in there.
     fn name(&self, file: &Path) -> String {
-        let file = plain(file);
-        if let Some(name) = self.names.get(&file) {
+        if let Some(name) = self.names.get(&real(file)) {
             return name.clone();
         }
+        let file = plain(file);
         let file = file.strip_prefix(&self.root).unwrap_or(&file);
         let name = file.to_string_lossy();
         match cfg!(windows) {
@@ -1301,12 +1308,15 @@ impl Others {
         }
     }
 
-    /// The text of `file`.
-    fn text(&self, file: &File) -> Rc<str> {
-        let mut texts = self.texts.borrow_mut();
-        let text = texts.entry(file.get_path());
-        text.or_insert_with(|| file.get_contents().unwrap_or_default().into())
-            .clone()
+    /// The name and the text of `file`.
+    fn read(&self, file: &File) -> (Rc<str>, Rc<str>) {
+        let path = file.get_path();
+        let mut read = self.read.borrow_mut();
+        let known = read.entry(path.clone()).or_insert_with(|| {
+            let text = text::contents(file).unwrap_or_default();
+            (self.name(&path).into(), text.into())
+        });
+        known.clone()
     }
 }
 
@@ -1500,9 +1510,9 @@ impl Walker<'_> {
         if file.get_offset_location(start.offset).is_in_main_file() {
             return None;
         }
-        let text = self.others.text(&file);
+        let (name, text) = self.others.read(&file);
         let range = comment_range(entity, raw, &text)?;
-        Some((self.others.name(&file.get_path()), text, range))
+        Some((name.to_string(), text, range))
     }
 
     /// The comment of `entity` as written, and where it is in this file, if
@@ -2493,8 +2503,11 @@ fn comment_range(entity: &Entity, raw: &str, source: &str) -> Option<(usize, usi
     (text.replace("\r\n", "\n") == raw.replace("\r\n", "\n")).then_some((from, to))
 }
 
-/// Moves `from`'s docs to `into`, with where they are.
+/// Moves `from`'s docs to `into`, with where they are, if it has any.
 fn take_docs(into: &mut Item, from: &mut Item) {
+    if from.docs.is_none() {
+        return;
+    }
     let own = into.location.as_ref().map(|l| l.file.as_str());
     let file = from.file_of_docs().filter(|file| own != Some(*file));
     into.docs_file = file.map(str::to_owned);

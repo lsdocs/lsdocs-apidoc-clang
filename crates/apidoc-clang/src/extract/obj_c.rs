@@ -27,7 +27,7 @@ const EXTENSION: &str = "extension";
 /// `Shape()`. As written: clang has no class it does not know.
 pub(super) fn category_name(entity: &Entity) -> Option<String> {
     let start = text::written(entity)?.get_start().get_expansion_location();
-    let source = start.file?.get_contents()?;
+    let source = text::contents(&start.file?)?;
     let (_, name) = obj_c::begins(source.get(start.offset as usize..)?)?;
     Some(name)
 }
@@ -206,7 +206,7 @@ fn bases<'tu>(
         let file = start.file?;
         let text = files
             .entry(file.get_path())
-            .or_insert_with(|| file.get_contents().unwrap_or_default());
+            .or_insert_with(|| text::contents(&file).unwrap_or_default());
         let from = start.offset as usize;
         let (at, _) = obj_c::begins(text.get(from..)?)?;
         let named = obj_c::protocols(&text[from + at..]).into_iter();
@@ -601,7 +601,7 @@ impl Walker<'_> {
             return Some(self.macros.says(self.active.get(at..)?));
         }
         // Of an earlier declaration.
-        Some(self.macros.says(file.get_contents()?.get(at..)?))
+        Some(self.macros.says(text::contents(&file)?.get(at..)?))
     }
 
     /// The enums without a name among `children` that a macro declares

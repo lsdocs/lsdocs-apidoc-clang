@@ -223,3 +223,79 @@ namespace geo { void other(); }
     assert_eq!((own.as_str(), from.as_str()), ("base.h", "shape.h"));
     assert!(shape[at..].starts_with("More of it."));
 }
+
+#[test]
+fn files_that_are_not_utf_8_are_read() {
+    let header = "\
+#include \"base.hpp\"
+struct D : B { void run() override; void go() override; };
+";
+    let dir = Headers::new("comments-latin", &[("a.hpp", header)]);
+    let base = b"// \xa9 Acme\nstruct B {\n  /** Runs. */\n  virtual void run();\n  /** G\xf6. */\n  virtual void go();\n};\n";
+    std::fs::create_dir_all(dir.0.join("ext")).unwrap();
+    std::fs::write(dir.0.join("ext/base.hpp"), base).unwrap();
+    let include = format!("-I{}", dir.0.join("ext").display());
+    let found = dir.extract(json!({"paths": ["a.hpp"], "args": [include]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    assert_eq!(
+        find(&found.items, "D::run").docs.as_deref().unwrap(),
+        "Runs."
+    );
+    let (_, from, at) = places(&found, "D::run");
+    assert_eq!(from, "ext/base.hpp");
+    assert!(base[at..].starts_with(b"Runs."));
+    assert!(
+        find(&found.items, "D::go")
+            .docs
+            .as_deref()
+            .unwrap()
+            .starts_with('G')
+    );
+
+    // So are those of Objective-C.
+    let shape = "\
+#import \"base.h\"
+@interface Shape : Base
+- (void)draw;
+@end
+";
+    let dir = Headers::new("comments-latin-objc", &[("shape.h", shape)]);
+    let base = b"// \xa9 Acme\n@protocol P\n/// Draws.\n- (void)draw;\n@end\n@interface Base <P>\n@end\n@interface Base (More)\n- (void)more;\n@end\n";
+    std::fs::write(dir.0.join("base.h"), base).unwrap();
+    let found = dir.extract(json!({"paths": ["shape.h"], "extensions": {"h": "obj-c"}}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let (_, from, at) = places(&found, "Shape::draw");
+    assert_eq!(from, "base.h");
+    assert!(base[at..].starts_with(b"Draws."));
+}
+
+/// A header is named as in `paths`, however it is included.
+#[test]
+#[cfg(windows)]
+fn a_header_included_in_another_case_has_its_name() {
+    let dir = Headers::new(
+        "comments-case",
+        &[
+            (
+                "inc/base.hpp",
+                "struct B { /** Runs. */ virtual void run(); };\n",
+            ),
+            (
+                "inc/a.hpp",
+                "#include \"Base.hpp\"\nstruct D : B { void run() override; };\n",
+            ),
+        ],
+    );
+    let found = dir.extract(json!({"paths": ["inc/a.hpp", "inc/base.hpp"]}));
+    assert_eq!(places(&found, "D::run").1, "inc/base.hpp");
+}
+
+#[test]
+fn what_has_no_comment_has_no_file_of_one() {
+    let dir = Headers::new(
+        "comments-none",
+        &[("a.hpp", "namespace n {}\n"), ("b.hpp", "namespace n {}\n")],
+    );
+    let found = dir.extract(json!({"paths": ["a.hpp", "b.hpp"]}));
+    assert_eq!(find(&found.items, "n").docs_file, None);
+}

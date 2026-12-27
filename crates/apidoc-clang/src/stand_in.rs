@@ -97,7 +97,7 @@ pub(crate) fn missing(tu: &TranslationUnit) -> Vec<String> {
     let modules = tu.get_diagnostics();
     let modules = modules.iter().filter_map(|d| {
         let at = d.get_location().get_file_location();
-        let text = at.file?.get_contents()?;
+        let text = crate::text::contents(&at.file?)?;
         let line = text.lines().nth((at.line as usize).checked_sub(1)?)?;
         let name = line.trim_start().strip_prefix("@import")?;
         let name = name.split([';', '.']).next()?.trim();

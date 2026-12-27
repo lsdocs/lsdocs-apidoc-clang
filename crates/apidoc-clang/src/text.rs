@@ -7,7 +7,7 @@ use crate::extract::{declares_concept, may_be_concept, path_of};
 use crate::macros::Macros;
 use crate::marks::{may_name, naming};
 use crate::obj_c::is_bracketed;
-use clang::source::{SourceLocation, SourceRange};
+use clang::source::{File, SourceLocation, SourceRange};
 use clang::token::TokenKind;
 use clang::{Entity, EntityKind, EntityVisitResult, ObjCAttributes, PrintingPolicyFlag};
 use lsdocs_apidoc::docstring::{
@@ -97,7 +97,7 @@ fn whole_head<'tu>(
     let whole = || {
         let end = range.get_end().get_expansion_location();
         let file = end.file?;
-        let source = file.get_contents()?;
+        let source = contents(&file)?;
         let after = source.get(end.offset as usize..)?;
         let rest = after_comments(after);
         let word = rest.find(|c| !is_letter(c)).unwrap_or(rest.len());
@@ -189,12 +189,35 @@ pub(crate) fn literal(text: &str, is_raw: bool) -> usize {
     end.map_or(text.len(), |(at, _)| at + 1)
 }
 
+/// The text of `file`, with a `?` for each byte that is not UTF-8, so that
+/// what follows stays where libclang says it is. Its own function panics if
+/// there is one.
+pub(crate) fn contents(file: &File) -> Option<String> {
+    // The header that is read is known to be UTF-8, and may have more lines
+    // than are on disk.
+    if file.get_offset_location(0).is_in_main_file() {
+        return file.get_contents();
+    }
+    let Ok(bytes) = std::fs::read(file.get_path()) else {
+        return file.get_contents();
+    };
+    let replaced = |bytes: &[u8]| {
+        let mut out = String::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            out.push_str(chunk.valid());
+            out.extend(chunk.invalid().iter().map(|_| '?'));
+        }
+        out
+    };
+    Some(String::from_utf8(bytes).unwrap_or_else(|e| replaced(e.as_bytes())))
+}
+
 /// Where the function `entity` is written, by its name and parameters: from
 /// the end of what is before it to its body or `;`.
 fn around_name<'tu>(entity: &Entity<'tu>, macros: &Macros) -> Option<SourceRange<'tu>> {
     let name = entity.get_location()?.get_expansion_location();
     let file = name.file?;
-    let source = file.get_contents()?;
+    let source = contents(&file)?;
     let parameters = entity.get_children().into_iter();
     let last = parameters
         .filter(|c| c.get_kind() == EntityKind::ParmDecl)
@@ -419,7 +442,7 @@ pub(crate) fn arguments(entity: &Entity) -> Option<String> {
 fn head<'tu>(entity: &Entity<'tu>, range: &SourceRange<'tu>) -> Option<SourceRange<'tu>> {
     let name = entity.get_location()?.get_expansion_location();
     let file = name.file?;
-    let source = file.get_contents()?;
+    let source = contents(&file)?;
     let length = end_of_head(source.get(name.offset as usize..)?);
     let end = name.offset + u32::try_from(length).ok()?;
     (end < range.get_end().get_expansion_location().offset)
