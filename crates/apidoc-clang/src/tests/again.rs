@@ -87,6 +87,14 @@ struct H { int x; };
 /** \\private */
 struct I { int x; };
 ";
+    // In one header, and with the definition first, too.
+    let cond = &b[..b.find("/** ").unwrap()];
+    for header in [format!("{a}{cond}"), format!("{cond}{a}")] {
+        let found = read("hidden-one", &[("a.hpp", &header)]);
+        is_shown(&found, "H", "Handle.");
+    }
+    let found = read("hidden-first", &[("b.hpp", cond), ("a.hpp", a)]);
+    is_shown(&found, "H", "Handle.");
     let found = read("hidden", &[("a.hpp", a), ("b.hpp", b)]);
     assert_eq!(paths(&found), ["H", "I"]);
     for (name, text) in [("H", "Handle."), ("I", "Other.")] {
@@ -486,4 +494,132 @@ fn a_hidden_file_comment_is_not_shown() {
     let header = "/// \\cond\nint z;\n/** \\file\n * Secret. */\n/// \\endcond\nint y;\n";
     let found = read("file", &[("a.hpp", header)]);
     assert_eq!(found.items[0].docs, None);
+}
+
+/// Whether `name` is there once, visible, with `text`.
+#[track_caller]
+fn is_shown(found: &Extracted, name: &str, text: &str) {
+    let all = paths(found);
+    assert_eq!(all.iter().filter(|p| *p == name).count(), 1, "{all:?}");
+    let item = find(&found.items, name);
+    assert_eq!(item.visibility, Visibility::Public, "{name}");
+    assert_eq!(item.docs.as_deref().unwrap_or_default(), text, "{name}");
+    assert!(item.overloads.is_empty(), "{name}");
+}
+
+#[test]
+fn a_visible_declaration_comes_before_a_hidden_one() {
+    let hidden = "\
+/// \\cond
+int z;
+/** Secret. */
+void f();
+void bare();
+extern int count;
+typedef int number;
+/** Secret. */
+struct Shape;
+/** Secret. */
+struct Opaque;
+/// \\endcond
+";
+    let visible = "\
+/** Public. */
+void f();
+void bare();
+/** Public. */
+extern int count;
+/** Public. */
+typedef int number;
+struct Shape { int x; };
+/** Public. */
+struct Opaque;
+";
+    let both = format!("{hidden}{visible}");
+    let one = read("shown-one", &[("a.hpp", &both)]);
+    let two = read("shown-two", &[("a.hpp", hidden), ("b.hpp", visible)]);
+    is_shown(&one, "number", "Public.");
+    for found in [one, two] {
+        for name in ["f", "count", "Opaque"] {
+            is_shown(&found, name, "Public.");
+        }
+        is_shown(&found, "bare", "");
+        is_shown(&found, "Shape", "");
+        assert_eq!(find(&found.items, "Shape").members.len(), 1);
+    }
+}
+
+#[test]
+fn a_hidden_overload_may_be_visible_later() {
+    let header = "\
+/// \\cond
+int z;
+void g(int);
+void g(char);
+/// \\endcond
+/** Of the long. */
+void g(long);
+/** Of the char. */
+void g(char);
+";
+    let found = read("shown-overloads", &[("a.hpp", header)]);
+    let g = find(&found.items, "g");
+    assert_eq!(g.visibility, Visibility::Public);
+    let of_each: Vec<_> = g
+        .overloads
+        .iter()
+        .map(|o| (o.docs.as_deref(), &o.visibility))
+        .collect();
+    assert_eq!(
+        of_each,
+        [
+            (None, &Visibility::Private),
+            (Some("Of the long."), &Visibility::Public),
+            (Some("Of the char."), &Visibility::Public),
+        ]
+    );
+}
+
+#[test]
+fn what_is_defined_outside_of_something_hidden_stays_hidden() {
+    let header = "\
+/// \\cond
+int z;
+struct A { void f(); struct B; };
+/// \\endcond
+struct C {
+  /// \\cond
+  int y;
+  void g();
+  /// \\endcond
+};
+inline void A::f() {}
+struct A::B { int x; };
+inline void C::g() {}
+";
+    let found = read("shown-outside", &[("a.hpp", header)]);
+    let all = paths(&found);
+    assert!(!all.iter().any(|p| p == "f" || p == "g"), "{all:?}");
+    assert_eq!(find(&found.items, "A").visibility, Visibility::Private);
+    assert!(all.iter().any(|p| p == "A::B"), "{all:?}");
+    assert_eq!(find(&found.items, "C::g").visibility, Visibility::Private);
+}
+
+#[test]
+fn what_is_only_hidden_stays_so() {
+    let header = "/// \\cond\nint z;\n/** Secret. */\nvoid f();\nvoid f();\n/// \\endcond\n";
+    let found = read("shown-never", &[("a.hpp", header), ("b.hpp", header)]);
+    let f = find(&found.items, "f");
+    assert_eq!(f.visibility, Visibility::Private);
+    assert_eq!(f.docs.as_deref(), Some("Secret."));
+}
+
+#[test]
+fn a_comment_of_its_own_comes_before_that_of_an_included_header() {
+    let a = "#include \"_s.hpp\"\n/** Own. */\nvoid f();\n/** Own. */\nstruct S { int x; };\n";
+    let included = "/** Included. */\nvoid f();\n/** Included. */\nstruct S;\n";
+    let dir = Headers::new("again-included-own", &[("a.hpp", a), ("_s.hpp", included)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(docs(&found, "f"), "Own.");
+    assert_eq!(docs(&found, "S"), "Own.");
 }

@@ -305,7 +305,8 @@ header:
 is a warning.
 
 `\copydoc name` puts in the documentation of another item, `\copybrief name`
-its first paragraph and `\copydetails name` the rest.
+its first paragraph and `\copydetails name` the rest. They copy from a private
+or hidden item too, as you name it yourself.
 
 An item declared in several headers is documented where the first of them
 in `paths` declares it, with the first comment one has. A class or struct is
