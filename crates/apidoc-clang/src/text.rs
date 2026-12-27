@@ -169,7 +169,7 @@ fn comment(text: &str) -> usize {
 
 /// How long the string or character literal is that `text` starts with, a
 /// raw one (`R"x(a)x"`) from its `"` on if `is_raw`.
-fn literal(text: &str, is_raw: bool) -> usize {
+pub(crate) fn literal(text: &str, is_raw: bool) -> usize {
     let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return 0;
     };

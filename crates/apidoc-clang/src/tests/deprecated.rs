@@ -154,3 +154,160 @@ fn links_stay_where_they_are() {
         .collect();
     assert_eq!(linked, ["I", "I"]);
 }
+
+/// What is before or after it has no say.
+#[test]
+fn a_reason_is_its_own() {
+    let long = "Not deprecated (\"Quote\") as it's said.\n".repeat(25);
+    let header = format!(
+        r#"
+template <class A, class B> struct map {{}};
+enum f {{ fa [[deprecated]] = 1 << 0, fb = 1 << 1, fc [[deprecated("Use fb.")]] = 1 << 2 }};
+struct X {{}};
+[[deprecated]] bool operator<(X, X);
+[[deprecated("After.")]] void a();
+struct S {{ [[deprecated("Use n.")]] map<int, int> m; map<int, int> n; }};
+[[deprecated("Both.")]] extern int b, c;
+/** {long} */
+[[deprecated("Use a.")]] void d();
+/** {long} */
+[[deprecated]] void e();
+#define UNUSED [[deprecated("Of the macro.")]] /* old */
+[[deprecated]] void g();
+[[deprecated]] void use_deprecated(const char *why = "A default.");
+template <int N, bool B = (N < 3)> [[deprecated]] void h();
+struct T {{ [[deprecated("Gone.")]] T(char) = delete; }};
+struct [[deprecated("Early.")]] O;
+struct O {{}};
+"#
+    );
+    let dir = Headers::new("deprecated-own", &[("a.hpp", &header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(found.diagnostics, []);
+    let shown = deprecated(Lang::Cpp, &found.items);
+    let shown: Vec<&str> = shown
+        .iter()
+        .map(|s| s.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "f::fa: ",
+            "f::fc: Use fb.",
+            "operator<: ",
+            "a: After.",
+            "S::m: Use n.",
+            "b: Both.",
+            "c: Both.",
+            "d: Use a.",
+            "e: ",
+            "g: ",
+            "use_deprecated: ",
+            "h: ",
+            "T::T: Gone.",
+            "O: Early.",
+        ]
+    );
+}
+
+/// The text of the attribute is what the compiler has.
+#[test]
+fn reasons_are_read_as_the_compiler_does() {
+    let header = r####"
+#define V "2.0"
+#define WHY "Use b" V "."
+#define LEGACY __attribute__((deprecated("Use n.")))
+#define SINCE(v, why) [[deprecated(why)]]
+#define FOR(f) __attribute__((deprecated("Use '" #f "' instead")))
+#define CAT(a, b) a##b
+#define PASTED(why) __attribute__((CAT(depre, cated)(why)))
+#define ANY(...) [[deprecated(__VA_ARGS__)]]
+[[deprecated("Since " V " no")]] void a();
+[[deprecated(WHY)]] void b();
+LEGACY void c();
+SINCE("1.2", "Use m.") void d();
+FOR(g_new) void e();
+[[deprecated(R"x(Use "b", it's)x")]] void f();
+[[deprecated("tab\tslash\\ \"q\"")]] void g();
+PASTED("Glued.") void h();
+ANY("Any.") void i();
+template <class T> FOR(vector) void j(T t);
+template <class T> SINCE("1", "V.") T k = T{};
+"####;
+    let dir = Headers::new("deprecated-reasons", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(found.diagnostics, []);
+    assert_eq!(
+        deprecated(Lang::Cpp, &found.items),
+        [
+            "a: Since 2.0 no | void a()",
+            "b: Use b2.0. | void b()",
+            "c: Use n. | void c()",
+            "d: Use m. | void d()",
+            "e: Use 'g_new' instead | void e()",
+            "f: Use \"b\", it's | void f()",
+            "g: tab slash\\ \"q\" | void g()",
+            "h: Glued. | void h()",
+            "i: Any. | void i()",
+            "j: Use 'vector' instead | template <class T> void j(T t)",
+            "k: V. | template <class T> T k = T{ ... }",
+        ]
+    );
+}
+
+/// An attribute or macro that says more, or something else, stays.
+#[test]
+fn what_does_not_deprecate_stays() {
+    let header = r#"
+#define AVAIL(i) __attribute__((availability(macos, introduced = i, deprecated = 100000)))
+#define NOTE(deprecated) __attribute__((annotate(deprecated)))
+int a(int) AVAIL(10.9);
+template <class T> class AVAIL(10.9) b {};
+template <class T> class NOTE("x") c {};
+int d [[deprecated, gnu::noinline]] ();
+int e(int) __attribute__((noinline, deprecated, cold));
+int f [[using gnu: deprecated("x"), noinline]] ();
+int g [[using gnu: noinline, deprecated("x")]] ();
+void h(int x [[deprecated("Only x.")]], int y);
+"#;
+    let dir = Headers::new("deprecated-stays", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(
+        deprecated(Lang::Cpp, &found.items),
+        [
+            "d:  | int d [[gnu::noinline]] ()",
+            "e:  | int e(int) __attribute__((noinline, cold))",
+            "f: x | int f [[using gnu: noinline]] ()",
+            "g: x | int g [[using gnu: noinline]] ()",
+        ]
+    );
+    let shown = |path: &str| sig(Lang::Cpp, &found.items, path).replace('\n', " ");
+    assert_eq!(
+        ["a", "b", "c", "h"].map(shown),
+        [
+            "int a(int) AVAIL(10.9)",
+            "template <class T> class AVAIL(10.9) b",
+            "template <class T> class NOTE(\"x\") c",
+            "void h(int x [[deprecated(\"Only x.\")]], int y)",
+        ]
+    );
+}
+
+/// Macros of macros are read up to a limit.
+#[test]
+fn macros_have_an_end() {
+    let mut header = "#define A0\n#define SELF SELF2\n#define SELF2 SELF\n".to_owned();
+    for i in 1..=40 {
+        let before = i - 1;
+        header.push_str(&format!("#define A{i} A{before} A{before}\n"));
+    }
+    header.push_str("#define B0 __attribute__((deprecated(\"Deep.\")))\n");
+    for i in 1..=30 {
+        header.push_str(&format!("#define B{i} B{}\n", i - 1));
+    }
+    // Not `A40`, which the compiler itself would be long at.
+    header.push_str("#ifdef A40\n#endif\nvoid a(A12);\nB30 void b();\n");
+    let dir = Headers::new("macros-end", &[("a.hpp", &header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(deprecated(Lang::Cpp, &found.items), ["b: Deep. | void b()"]);
+}

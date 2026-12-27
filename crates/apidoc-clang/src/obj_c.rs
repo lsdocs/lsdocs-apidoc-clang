@@ -8,15 +8,14 @@ use std::collections::HashSet;
 use clang::Entity;
 use lsdocs_apidoc::{ItemKind, Param, ParamKind, Signature, Visibility};
 
-use crate::macros::Macros;
-use crate::text::{self, MAX_LINE, Piece};
+use crate::text::{self, MAX_LINE, Piece, literal};
 
 /// A word of a declaration: a name, a number, or a punctuation mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Word<'a> {
-    text: &'a str,
+pub(crate) struct Word<'a> {
+    pub text: &'a str,
     /// Where it is in the text.
-    at: usize,
+    pub at: usize,
     /// Whether whitespace or a comment is before it.
     space: bool,
 }
@@ -70,7 +69,12 @@ impl<'a> Iterator for Words<'a> {
             // `1'000`.
             let of_number = |c| c == '\'' && first.is_ascii_digit();
             let end = rest.find(|c| !of_name(c) && !of_number(c));
-            end.unwrap_or(rest.len())
+            let end = end.unwrap_or(rest.len());
+            // `R"(a)"`.
+            match rest[..end].ends_with('R') && rest[end..].starts_with('"') {
+                true => end + literal(&rest[end..], true),
+                false => end,
+            }
         } else if rest.starts_with("...") {
             3
         } else if rest.starts_with("->") {
@@ -94,6 +98,11 @@ impl<'a> Iterator for Words<'a> {
         self.at += length;
         Some(word)
     }
+}
+
+/// The words of `text`.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = Word<'_>> + Clone {
+    Words { text, at: 0 }
 }
 
 /// A declaration, without what is not its own: macros, attributes, a body.
@@ -416,29 +425,6 @@ pub(crate) fn category(name: &str) -> Option<(&str, &str)> {
     name.strip_suffix(')')?.split_once('(')
 }
 
-/// The end of `text` that no declaration in it is: what is after its last
-/// `;`, `,`, brace or `@end`.
-pub(crate) fn unended(text: &str) -> &str {
-    let mut from = 0;
-    let mut depth = 0usize;
-    let mut before = "";
-    for word in (Words { text, at: 0 }) {
-        match word.text {
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth = depth.saturating_sub(1),
-            "," if depth > 0 => {}
-            ";" | "," | "{" | "}" => {
-                from = word.end();
-                depth = 0;
-            }
-            "end" if before == "@" => from = word.end(),
-            _ => {}
-        }
-        before = word.text;
-    }
-    &text[from..]
-}
-
 /// Where the protocols are named, in the class, category or protocol `text`
 /// starts with, that it takes from: not in the arguments of its superclass
 /// (`Box<id<P>>`).
@@ -459,81 +445,6 @@ pub(crate) fn protocols(text: &str) -> Vec<usize> {
         }
     }
     out
-}
-
-/// What the source says of why something is deprecated.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Reason {
-    /// Text, as Markdown.
-    Given(String),
-    /// It is not deprecated yet (`API_TO_BE_DEPRECATED`).
-    NotYet,
-}
-
-/// Where a declaration ends that may be deprecated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End {
-    /// At a `;`, bodies left out.
-    Semicolon,
-    /// At its body, or a `;`.
-    Body,
-    /// At a `,`, or the end of what it is in.
-    Comma,
-}
-
-/// The reason in the attribute or macro that deprecates the declaration
-/// `text` starts with, as Markdown: `Use b.` of
-/// `API_DEPRECATED("Use b.", ios(2.0, 9.0))`.
-pub(crate) fn why_deprecated(text: &str, end: End, macros: &Macros) -> Option<Reason> {
-    let mut reader = Reader {
-        words: Words { text, at: 0 },
-        taken: Vec::new(),
-    };
-    let mut depth = 0usize;
-    while let Some(word) = reader.take() {
-        match word.text {
-            ";" if depth == 0 => break,
-            "," if depth == 0 && end == End::Comma => break,
-            "{" if depth == 0 && end == End::Body => break,
-            "{" => {
-                // Its own members may be deprecated.
-                let mut open = 1usize;
-                while open > 0 {
-                    match reader.take()?.text {
-                        "{" => open += 1,
-                        "}" => open -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            "(" | "[" | "<" => depth += 1,
-            ")" | "]" | ">" => depth = depth.saturating_sub(1),
-            "}" => break,
-            name if (name.to_lowercase().contains("deprecated") || macros.deprecates(name))
-                && reader.is_next("(") =>
-            {
-                let from = reader.taken.len();
-                reader.take_group("(");
-                let given = reader.taken[from..].iter().map(|w| w.text);
-                if given.clone().any(|w| w == "API_TO_BE_DEPRECATED") {
-                    return Some(Reason::NotYet);
-                }
-                let strings = given
-                    .skip_while(|w| !w.starts_with('"'))
-                    .map_while(|w| w.strip_prefix('"')?.strip_suffix('"'));
-                let reason = strings.collect::<String>().replace("\\\"", "\"");
-                if reason.is_empty() {
-                    continue;
-                }
-                return Some(Reason::Given(match name.ends_with("REPLACEMENT") {
-                    true => format!("Use `{reason}`."),
-                    false => reason,
-                }));
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Where `@public` and the like are among the instance variables of the
@@ -705,23 +616,6 @@ pub(crate) fn after_type_words(text: &str) -> HashSet<&str> {
         before = word.text;
     }
     out
-}
-
-/// Whether an attribute deprecates the declaration `text` starts with,
-/// before its body.
-pub(crate) fn is_deprecated(text: &str, macros: &Macros) -> bool {
-    let mut depth = 0usize;
-    for word in (Words { text, at: 0 }) {
-        match word.text {
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth = depth.saturating_sub(1),
-            "{" | ";" if depth == 0 => break,
-            "deprecated" | "__deprecated__" if depth > 1 => return true,
-            name if macros.deprecates(name) => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// The item a hand-written declaration declares, its name and signature.
