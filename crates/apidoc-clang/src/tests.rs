@@ -2,6 +2,7 @@
 
 //! These load libclang (10 or later), which must be installed.
 
+mod deprecated;
 mod elsewhere;
 mod obj_c;
 mod obj_cpp;

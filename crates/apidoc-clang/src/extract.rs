@@ -28,6 +28,7 @@ use serde_json::Value;
 use lsdocs_apidoc_plugin::{GroupDocs, Language, Run};
 
 use crate::Lang;
+use crate::macros::Macros;
 use crate::marks::{Marks, Named, bare, may_name};
 use crate::overloads;
 use crate::stand_in;
@@ -586,10 +587,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             .collect();
         let marks = Marks::read(&source, &inactive);
         let selectors = mode.has_obj_c().then(|| obj_c::selectors(&tu));
-        let active = match mode.has_obj_c() {
-            true => Cow::Owned(crate::obj_c::active(&source, &inactive)),
-            false => Cow::Borrowed(source.as_str()),
-        };
+        let active = crate::obj_c::active(&source, &inactive);
+        let macros = Macros::of(&tu);
         // Each of its languages has a header of its own, of one name.
         let mut parts = Vec::new();
         let mut comments = Vec::new();
@@ -608,7 +607,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 openings: &mut openings,
                 scopes: Vec::new(),
                 selectors: selectors.clone(),
-                active: Cow::Borrowed(&*active),
+                active: &active,
+                macros: &macros,
             };
             // The header is a module, not part of its members' names.
             let mut item = Item::new(ItemKind::Module, vec![header.module.clone()]);
@@ -1205,6 +1205,7 @@ fn merge(items: &mut Vec<Item>, mut item: Item) {
         if item.visibility == Visibility::Private {
             existing.visibility = Visibility::Private;
         }
+        existing.deprecated = existing.deprecated.take().or(item.deprecated);
         for member in item.members {
             merge(&mut existing.members, member);
         }
@@ -1265,9 +1266,10 @@ struct Walker<'a> {
     obj_c: bool,
     shown: &'a str,
     source: &'a str,
-    /// The source without what the preprocessor takes from it, if it is
-    /// Objective-C, all else in its place.
-    active: Cow<'a, str>,
+    /// The source without what the preprocessor takes from it, all else in
+    /// its place.
+    active: &'a str,
+    macros: &'a Macros,
     /// Whether to show internal text.
     internal: bool,
     /// Entities documented already (by USR), in any header:
@@ -1540,6 +1542,7 @@ impl Walker<'_> {
                     if shown {
                         self.set_docs(&mut item, &child);
                     }
+                    item.deprecated = self.deprecated(&child);
                     if shown && self.is_private(&child) {
                         item.visibility = Visibility::Private;
                     }
@@ -1693,9 +1696,7 @@ impl Walker<'_> {
         }
         self.set_docs(&mut item, entity);
         item.location = self.location(entity);
-        if self.obj_c {
-            item.deprecated = self.deprecated(entity);
-        }
+        item.deprecated = self.deprecated(entity);
         item.visibility = match entity.get_accessibility() {
             Some(Accessibility::Private) => Visibility::Private,
             Some(Accessibility::Protected) => Visibility::Protected,
@@ -1762,7 +1763,7 @@ impl Walker<'_> {
             EntityKind::UnionDecl => ItemKind::Union,
             _ => ItemKind::Class,
         };
-        let sig = text::declaration(entity, Stop::Body);
+        let sig = text::declaration(entity, Stop::Body, self.macros);
         let mut item = self.item(entity, kind, full.clone(), sig);
         item.bases = entity
             .get_children()
@@ -1843,7 +1844,7 @@ impl Walker<'_> {
         let name = name.map(str::to_owned).or_else(|| entity.get_name())?;
         let mut full = path.to_vec();
         full.push(name);
-        let mut sig = text::declaration(entity, Stop::Body);
+        let mut sig = text::declaration(entity, Stop::Body, self.macros);
         if self.obj_c {
             self.typedef_first(entity, &mut sig);
         }
@@ -1867,7 +1868,7 @@ impl Walker<'_> {
                 let name = c.get_name()?;
                 let mut full = path.to_vec();
                 full.push(name);
-                let sig = text::declaration(c, Stop::Whole);
+                let sig = text::declaration(c, Stop::Whole, self.macros);
                 let mut item = self.item(c, kind.clone(), full, sig);
                 // An anonymous enum's enumerator is a constant of its scope,
                 // still an enumerator to directives and roles.
@@ -1896,7 +1897,7 @@ impl Walker<'_> {
         };
         let mut full = path.to_vec();
         full.push(name);
-        let sig = text::declaration(entity, Stop::Function);
+        let sig = text::declaration(entity, Stop::Function, self.macros);
         // Methods, constructors, destructors and conversion functions are
         // functions to directives and roles.
         let construct =
@@ -1954,7 +1955,7 @@ impl Walker<'_> {
             _ if in_record => ItemKind::Field,
             _ => ItemKind::Variable,
         };
-        let sig = text::declaration(entity, Stop::Whole).map(text::cut_signature);
+        let sig = text::declaration(entity, Stop::Whole, self.macros).map(text::cut_signature);
         // A constant is a variable to directives and roles.
         let construct = (kind == ItemKind::Constant).then(|| "variable".to_owned());
         let mut item = self.item(entity, kind, full, sig);
@@ -1973,7 +1974,7 @@ impl Walker<'_> {
         if self.seen(entity) {
             return None;
         }
-        let sig = text::declaration(entity, Stop::Whole);
+        let sig = text::declaration(entity, Stop::Whole, self.macros);
         let mut item = self.item(entity, ItemKind::Other("concept".into()), full, sig);
         item.construct = Some("concept".to_owned());
         Some(item)
@@ -2012,17 +2013,18 @@ impl Walker<'_> {
                 } else {
                     self.record(&declared, path, Some(&name))?
                 };
-                item.signature = text::declaration(entity, Stop::Whole);
+                item.signature = text::declaration(entity, Stop::Whole, self.macros);
                 if item.docs.is_none() {
                     self.set_docs(&mut item, entity);
                 }
+                item.deprecated = item.deprecated.or_else(|| self.deprecated(entity));
                 item.location = self.location(entity);
                 return Some(item);
             }
         }
         let mut full = path.to_vec();
         full.push(name);
-        let sig = text::declaration(entity, Stop::Whole);
+        let sig = text::declaration(entity, Stop::Whole, self.macros);
         let mut item = self.item(entity, ItemKind::TypeAlias, full, sig);
         item.ty = entity
             .get_typedef_underlying_type()
@@ -2083,7 +2085,7 @@ fn ungroup(items: &mut [Item], groups: &[String]) {
 
 /// Whether `entity` is written in the header itself: its name is, though a
 /// macro may start it (`API int f(void)`), or its start.
-fn in_header(entity: &Entity) -> bool {
+pub(crate) fn in_header(entity: &Entity) -> bool {
     entity
         .get_location()
         .is_some_and(|name| name.is_in_main_file())

@@ -9,8 +9,9 @@ use lsdocs_apidoc::{DocNode, Item, ItemKind, RecordedNode, Signature, Visibility
 use lsdocs_apidoc::index::split_name;
 use lsdocs_apidoc_plugin::GroupDocs;
 
-use super::{Lists, Walker, add_lists, in_header, take_docs};
-use crate::obj_c::{self, End, Reason};
+use super::{Lists, Walker, add_lists, in_header, may_be_concept, take_docs};
+use crate::macros::Says;
+use crate::obj_c;
 use crate::text;
 
 /// The mark (in [`Item::extra`]) of an item that is C's too.
@@ -412,7 +413,7 @@ impl Walker<'_> {
             EXTENSION => class.to_owned(),
             _ => name.clone(),
         });
-        let signature = start.and_then(|at| obj_c::signature(entity, &self.active, at));
+        let signature = start.and_then(|at| obj_c::signature(entity, self.active, at));
         let mut item = self.item(entity, kind, full.clone(), signature);
         item.construct = Some(construct.to_owned());
         let children = entity.get_children();
@@ -494,7 +495,7 @@ impl Walker<'_> {
             }
             let mut full = path.to_vec();
             full.push(name);
-            let signature = obj_c::signature(child, &self.active, start);
+            let signature = obj_c::signature(child, self.active, start);
             let mut item = self.item(child, kind, full, signature);
             item.construct = Some(construct.to_owned());
             if item.docs.is_none() {
@@ -512,83 +513,54 @@ impl Walker<'_> {
     /// Why `entity` is deprecated by an attribute, if it is: empty if that
     /// does not say.
     pub(super) fn deprecated(&self, entity: &Entity) -> Option<String> {
-        let kind = entity.get_kind();
-        // clang says it of all in an enum that is.
-        if kind == EntityKind::EnumConstantDecl
-            && !entity.get_children().iter().any(|c| c.is_attribute())
-        {
-            return None;
-        }
         // `API_TO_BE_DEPRECATED` is version 100000.
         let platforms = entity.get_platform_availability().unwrap_or_default();
         let on_some = platforms
             .iter()
             .find(|p| p.deprecated.is_some_and(|version| version.x < 100_000));
-        // clang does not say it of a class template.
-        let is_template = || {
-            let text = place(entity).and_then(|(start, _)| self.active.get(start..));
-            kind == EntityKind::ClassTemplate && text.is_some_and(obj_c::is_deprecated)
-        };
-        if on_some.is_none()
-            && entity.get_availability() != Availability::Deprecated
-            && !is_template()
+        if let Some(message) = on_some.and_then(|p| p.message.clone())
+            && !message.is_empty()
         {
-            return None;
+            return Some(message);
         }
-        let message = on_some.and_then(|p| p.message.clone());
-        let message = message.filter(|m| !m.is_empty());
-        match message.map(Reason::Given).or_else(|| self.why(entity)) {
-            Some(Reason::NotYet) if on_some.is_none() => None,
-            Some(Reason::Given(why)) => Some(why),
-            _ => Some(String::new()),
+        let children = entity.get_children();
+        let attributes: Vec<_> = children.iter().filter(|c| c.is_attribute()).collect();
+        let mut say: Vec<Says> = attributes
+            .iter()
+            .filter_map(|a| self.attribute_says(a))
+            .collect();
+        // clang gives none of the template of an alias or a variable.
+        if entity.get_kind() == EntityKind::TypeAliasTemplateDecl || may_be_concept(entity) {
+            let text = place(entity).and_then(|(start, _)| self.active.get(start..));
+            say.extend(text.into_iter().flat_map(|text| self.macros.all_say(text)));
         }
+        let mut reasons = say.iter().filter_map(|says| match says {
+            Says::Deprecated(why) => Some(why),
+            _ => None,
+        });
+        let first = reasons.next();
+        let given = first.into_iter().chain(reasons).find(|why| !why.is_empty());
+        if let Some(why) = given.or(first) {
+            return Some(why.clone());
+        }
+        // By a macro this header does not use: that of another one. clang says
+        // it of all in an enum that is.
+        let is_known = !attributes.is_empty()
+            && entity.get_availability() == Availability::Deprecated
+            && !say.contains(&Says::NotYet);
+        (on_some.is_some() || is_known).then(String::new)
     }
 
-    /// Why `entity` is deprecated, as it is written: after its name, or
-    /// before the declaration.
-    fn why(&self, entity: &Entity) -> Option<Reason> {
-        // At most so many lines are looked at before it.
-        const LINES: usize = 20;
-        let (start, name) = place(entity)?;
-        let (from, end) = match entity.get_kind() {
-            EntityKind::ObjCInterfaceDecl
-            | EntityKind::ObjCProtocolDecl
-            | EntityKind::ObjCCategoryDecl => {
-                let text = self.active.get(start..)?;
-                let (at, _) = obj_c::begins(text)?;
-                let within = obj_c::why_deprecated(&text[..at], End::Semicolon);
-                if within.is_some() {
-                    return within;
-                }
-                (None, End::Semicolon)
-            }
-            // `int a, b`: each has its own.
-            EntityKind::ObjCPropertyDecl
-            | EntityKind::ObjCIvarDecl
-            | EntityKind::VarDecl
-            | EntityKind::FieldDecl
-            | EntityKind::EnumConstantDecl => (Some(name), End::Comma),
-            EntityKind::FunctionDecl | EntityKind::ClassTemplate => (Some(start), End::Body),
-            _ => (Some(start), End::Semicolon),
-        };
-        let after = from.and_then(|from| obj_c::why_deprecated(self.active.get(from..)?, end));
-        let may_be_before = !matches!(
-            entity.get_kind(),
-            EntityKind::EnumConstantDecl
-                | EntityKind::ObjCPropertyDecl
-                | EntityKind::ObjCInstanceMethodDecl
-                | EntityKind::ObjCClassMethodDecl
-        );
-        after.or_else(|| {
-            let to = match end {
-                End::Comma => name,
-                _ => start,
-            };
-            let before = self.active.get(..to).filter(|_| may_be_before)?;
-            let mut lines = before.rmatch_indices('\n');
-            let from = lines.nth(LINES).map_or(0, |(at, _)| at);
-            obj_c::why_deprecated(obj_c::unended(&before[from..]), End::Semicolon)
-        })
+    /// What `attribute` says, where it is written.
+    fn attribute_says(&self, attribute: &Entity) -> Option<Says> {
+        let start = attribute.get_range()?.get_start().get_expansion_location();
+        let file = start.file?;
+        let at = start.offset as usize;
+        if file.get_offset_location(start.offset).is_in_main_file() {
+            return Some(self.macros.says(self.active.get(at..)?));
+        }
+        // Of an earlier declaration.
+        Some(self.macros.says(file.get_contents()?.get(at..)?))
     }
 
     /// The enums without a name among `children` that a macro declares

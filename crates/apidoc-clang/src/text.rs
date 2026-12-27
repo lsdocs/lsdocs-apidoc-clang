@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::extract::{declares_concept, may_be_concept, path_of};
+use crate::macros::Macros;
 use crate::marks::{may_name, naming};
 use crate::obj_c::is_bracketed;
 use clang::source::{SourceLocation, SourceRange};
@@ -55,10 +56,16 @@ pub(crate) fn in_macro(location: &SourceLocation) -> bool {
 /// a macro that starts the declaration (`API int f(void)`), and it has none
 /// for a function with an `auto` parameter.
 pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
+    written_with(entity, &Macros::default())
+}
+
+/// [`written`], up to where it ends if what `macros` stand for is read: only
+/// that differs.
+fn written_with<'tu>(entity: &Entity<'tu>, macros: &Macros) -> Option<SourceRange<'tu>> {
     let Some(range) = entity.get_range() else {
-        return around_name(entity);
+        return around_name(entity, macros);
     };
-    let range = whole_head(entity, range);
+    let range = whole_head(entity, range, macros);
     let start = range.get_start();
     if !in_macro(&start) {
         return Some(range);
@@ -73,7 +80,11 @@ pub(crate) fn written<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
 /// `range`, where `entity` is written by libclang, with the end of a
 /// function's head it leaves out: all after the name if it returns a
 /// `decltype`, and in libclang 10 what is after `requires`.
-fn whole_head<'tu>(entity: &Entity<'tu>, range: SourceRange<'tu>) -> SourceRange<'tu> {
+fn whole_head<'tu>(
+    entity: &Entity<'tu>,
+    range: SourceRange<'tu>,
+    macros: &Macros,
+) -> SourceRange<'tu> {
     let is_function = matches!(
         entity.get_kind(),
         EntityKind::FunctionDecl
@@ -89,13 +100,12 @@ fn whole_head<'tu>(entity: &Entity<'tu>, range: SourceRange<'tu>) -> SourceRange
         let source = file.get_contents()?;
         let after = source.get(end.offset as usize..)?;
         let rest = after_comments(after);
-        let is_condition = rest
-            .strip_prefix("requires")
-            .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        let word = rest.find(|c| !is_letter(c)).unwrap_or(rest.len());
+        let is_condition = macros.is_condition(&rest[..word]);
         if !(is_condition || rest.starts_with('(') || rest.starts_with("->")) {
             return None;
         }
-        let end = end_of_function(entity, &source, end.offset)?;
+        let end = end_of_function(entity, &source, end.offset, macros)?;
         Some(SourceRange::new(
             range.get_start(),
             file.get_offset_location(end),
@@ -106,9 +116,9 @@ fn whole_head<'tu>(entity: &Entity<'tu>, range: SourceRange<'tu>) -> SourceRange
 
 /// Where the head of the function `entity` ends, which goes on at `from` in
 /// `source`: before what is declared next, if its body or `;` is a macro's.
-fn end_of_function(entity: &Entity, source: &str, from: u32) -> Option<u32> {
+fn end_of_function(entity: &Entity, source: &str, from: u32, macros: &Macros) -> Option<u32> {
     let head = source.get(from as usize..)?;
-    let (length, may_be_two) = read_head(head);
+    let (length, may_be_two) = read_head(head, macros);
     let end = from + u32::try_from(length).ok()?;
     if !may_be_two {
         return Some(end);
@@ -159,7 +169,7 @@ fn comment(text: &str) -> usize {
 
 /// How long the string or character literal is that `text` starts with, a
 /// raw one (`R"x(a)x"`) from its `"` on if `is_raw`.
-fn literal(text: &str, is_raw: bool) -> usize {
+pub(crate) fn literal(text: &str, is_raw: bool) -> usize {
     let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return 0;
     };
@@ -181,7 +191,7 @@ fn literal(text: &str, is_raw: bool) -> usize {
 
 /// Where the function `entity` is written, by its name and parameters: from
 /// the end of what is before it to its body or `;`.
-fn around_name<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
+fn around_name<'tu>(entity: &Entity<'tu>, macros: &Macros) -> Option<SourceRange<'tu>> {
     let name = entity.get_location()?.get_expansion_location();
     let file = name.file?;
     let source = file.get_contents()?;
@@ -190,7 +200,7 @@ fn around_name<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
         .filter(|c| c.get_kind() == EntityKind::ParmDecl)
         .filter_map(|c| Some(c.get_range()?.get_end().get_expansion_location().offset))
         .fold(name.offset, u32::max);
-    let end = end_of_function(entity, &source, last)?;
+    let end = end_of_function(entity, &source, last, macros)?;
     let is_directive = |line: u32| {
         let line = source.lines().nth((line as usize).saturating_sub(1));
         line.is_some_and(|l| l.trim_start().starts_with('#'))
@@ -231,7 +241,7 @@ fn around_name<'tu>(entity: &Entity<'tu>) -> Option<SourceRange<'tu>> {
 /// Where the body or `;` is that ends the declaration `text` is the rest of,
 /// or else what it is in, or a line of the preprocessor.
 fn end_of_head(text: &str) -> usize {
-    read_head(text).0
+    read_head(text, &Macros::default()).0
 }
 
 /// Whether `c` may be in a name.
@@ -260,6 +270,15 @@ struct Requires {
 }
 
 impl Requires {
+    /// [`Requires::read`] of what `word` stands for.
+    fn read_as(&mut self, word: &str, macros: &Macros) -> bool {
+        let mut is_in = false;
+        for word in macros.condition(word) {
+            is_in = self.read(word);
+        }
+        is_in
+    }
+
     /// Reads `word`, and says whether it is in the braces of an expression,
     /// or is one of them.
     fn read(&mut self, word: &str) -> bool {
@@ -320,7 +339,7 @@ impl Requires {
 
 /// [`end_of_head`], and whether a line before it may start another
 /// declaration.
-fn read_head(text: &str) -> (usize, bool) {
+fn read_head(text: &str, macros: &Macros) -> (usize, bool) {
     const GO_ON: [&str; 13] = [
         "->", "&", "|", ",", ")", "=", ":", "requires", "noexcept", "const", "volatile",
         "override", "final",
@@ -352,7 +371,7 @@ fn read_head(text: &str) -> (usize, bool) {
             Some(sign) => sign.len(),
             None => letters.max(c.len_utf8()),
         };
-        if !c.is_whitespace() && requires.read(&rest[..length]) {
+        if !c.is_whitespace() && requires.read_as(&rest[..length], macros) {
             at += length;
             continue;
         }
@@ -453,9 +472,10 @@ pub(crate) fn has_template_head(entity: &Entity) -> bool {
 
 /// An entity's declaration as the source writes it, from its first token
 /// to where `stop` says, whitespace and comments collapsed; a `template
-/// <...>` head on a line of its own. With links to the types it names.
-pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
-    let tokens = written(entity)?.tokenize();
+/// <...>` head on a line of its own, and without the attributes that
+/// deprecate it. With links to the types it names.
+pub(crate) fn declaration(entity: &Entity, stop: Stop, macros: &Macros) -> Option<Signature> {
+    let tokens = written_with(entity, macros)?.tokenize();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut depth = 0usize;
     let mut params_seen = false;
@@ -480,7 +500,7 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
             && stop == Stop::Whole
             && (pieces.first().is_none_or(|p| p.text != "template")
                 || end_of_template_head(&pieces).is_some());
-        let is_in_requires = !is_value && requires.read(&text);
+        let is_in_requires = !is_value && requires.read_as(&text, macros);
         match text.as_str() {
             _ if is_in_requires => {}
             "(" | "[" => depth += 1,
@@ -535,6 +555,7 @@ pub(crate) fn declaration(entity: &Entity, stop: Stop) -> Option<Signature> {
     if pieces.is_empty() {
         return None;
     }
+    let pieces = macros.without_deprecated(pieces);
     let head_end = end_of_template_head(&pieces);
     let end = last_end.unwrap_or_default();
     Some(laid_out(entity, &pieces, head_end, end, wrap))
