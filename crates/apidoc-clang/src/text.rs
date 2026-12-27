@@ -2192,6 +2192,62 @@ fn split_punct(word: &str) -> (&str, &str) {
     (&word[..end], &word[end..])
 }
 
+/// `text` without the comments it ends with that are no doc comments.
+fn before_plain_comments(text: &str) -> &str {
+    let mut text = text.trim_end();
+    loop {
+        let line = text.rfind('\n').map_or(0, |i| i + 1);
+        let block = text.strip_suffix("*/").and_then(|t| t.rfind("/*"));
+        // Not in a string, such as that of a URL.
+        let in_line = || {
+            let mut starts = text[line..].match_indices("//").map(|(i, _)| line + i);
+            starts.find(|&at| text[line..at].matches('"').count().is_multiple_of(2))
+        };
+        let Some(start) = block.or_else(in_line) else {
+            return text;
+        };
+        let is_doc = ["/**", "/*!", "///", "//!"].iter();
+        if is_doc.clone().any(|m| text[start..].starts_with(m)) {
+            return text;
+        }
+        text = text[..start].trim_end();
+    }
+}
+
+/// Where the attributes (`[[nodiscard]]`) and the linkage (`extern "C"`)
+/// before `offset` of `source` start, which libclang does not take for a
+/// part of what they are of.
+pub(crate) fn before_attributes(source: &str, offset: usize) -> usize {
+    let mut at = offset;
+    while let Some(text) = source.get(..at).map(before_plain_comments) {
+        let linkage = ["\"C\"", "\"C++\""]
+            .iter()
+            .find_map(|l| text.strip_suffix(l)?.trim_end().strip_suffix("extern"));
+        let start = linkage.map(str::len).or_else(|| {
+            let mut open = 0usize;
+            let mut in_string = false;
+            let attributes = text.ends_with("]]").then_some(text)?;
+            let (start, _) = attributes.rmatch_indices(['[', ']', '"']).find(|(at, c)| {
+                let before = &attributes[..*at];
+                let escapes = before.len() - before.trim_end_matches('\\').len();
+                match *c {
+                    "\"" if escapes.is_multiple_of(2) => in_string = !in_string,
+                    "]" if !in_string => open += 1,
+                    "[" if !in_string => open = open.saturating_sub(1),
+                    _ => {}
+                }
+                open == 0
+            })?;
+            text[start..].starts_with("[[").then_some(start)
+        });
+        let Some(start) = start else {
+            break;
+        };
+        at = start;
+    }
+    at
+}
+
 /// Where the doc comment that ends just before `offset` of `source` is, with
 /// those directly above it, which libclang joins.
 pub(crate) fn comment_before(source: &str, offset: usize) -> Option<(usize, usize)> {
