@@ -667,7 +667,10 @@ struct Ball { void roll(); };
         {obj-c:meth}`-[Ball roll]` {obj-c:meth}`-[Shape side]`\n";
     let run = build(&dir.0, settings, &[("a.md", page)]).await;
     let last = run.documents[0].0.children.last().unwrap();
-    assert_eq!(links(std::slice::from_ref(last)), [""; 0]);
+    assert_eq!(
+        links(std::slice::from_ref(last)),
+        ["-[Shape side] -> #obj-c.Shape.side"]
+    );
     let missing: Vec<&str> = run.documents[0]
         .1
         .iter()
