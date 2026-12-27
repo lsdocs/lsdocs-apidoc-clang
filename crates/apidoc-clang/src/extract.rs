@@ -1437,12 +1437,19 @@ impl Again {
         }
         // Where the declarations were of those defined.
         let mut places = HashMap::new();
-        for (opaque, definition) in self.defined.into_inner() {
-            if let Some(at) = Self::define(&opaque, &definition, headers) {
-                places.insert(definition.path, (opaque.location, at));
+        let defined = self.defined.into_inner();
+        for (opaque, definition) in &defined {
+            if let Some((_, at)) = opaque.find(headers) {
+                places.insert(definition.path.clone(), (opaque.location.clone(), at));
             }
         }
-        for declared in self.outside.into_inner() {
+        for (opaque, definition) in &defined {
+            Self::define(opaque, definition, headers);
+        }
+        // Each is put where it was if those before it are there again.
+        let mut outside = self.outside.into_inner();
+        outside.sort_by_key(|d| places.get(&d.path).map_or(usize::MAX, |(_, at)| *at));
+        for declared in outside {
             let Some((_, scope)) = declared.path.split_last() else {
                 continue;
             };
@@ -1466,8 +1473,8 @@ impl Again {
     }
 
     /// Has the item of `definition` in place of that of `opaque`, unless
-    /// only the definition is hidden. Gives where that was.
-    fn define(opaque: &Declared, definition: &Declared, headers: &mut [Item]) -> Option<usize> {
+    /// only the definition is hidden.
+    fn define(opaque: &Declared, definition: &Declared, headers: &mut [Item]) -> Option<()> {
         let is_private = |found: Option<(&mut Item, usize)>| {
             found.map(|(item, _)| item.visibility == Visibility::Private)
         };
@@ -1477,7 +1484,7 @@ impl Again {
             definition.take(headers);
             return None;
         }
-        let (mut known, at) = opaque.take(headers)?;
+        let (mut known, _) = opaque.take(headers)?;
         let (item, _) = definition.find_mut(headers)?;
         if item.docs.is_none() {
             take_docs(item, &mut known);
@@ -1491,7 +1498,7 @@ impl Again {
             }
         }
         item.deprecated = item.deprecated.take().or(known.deprecated);
-        Some(at)
+        Some(())
     }
 }
 
@@ -2096,10 +2103,26 @@ impl Walker<'_> {
                 })
     }
 
+    /// Whether `entity` has a comment in this header, and neither is hidden.
+    /// It may be that of another declaration of the same: libclang gives
+    /// the first there is, one of an included file too.
+    fn says_here(&self, entity: &Entity) -> bool {
+        let line = entity.get_location().map(|l| l.get_file_location().line);
+        if line.is_some_and(|l| self.marks.hides(l)) {
+            return false;
+        }
+        let Some((_, Some((_, end)))) = self.raw_comment(entity) else {
+            return false;
+        };
+        let above = self.source.get(..end).unwrap_or_default().trim_end();
+        let line = above.matches('\n').count() + 1;
+        !self.marks.hides(u32::try_from(line).unwrap_or(u32::MAX))
+    }
+
     /// Whether `entity` declares what `declared` does, of the same USR.
-    /// Function templates that differ in a concept can have one, and so can
-    /// functions with an `auto` parameter: with a concept, those are the
-    /// same if they are written so.
+    /// Function templates that differ in a concept or an expression can have
+    /// one, and so can functions with an `auto` parameter: with such, those
+    /// are the same if they are written so.
     fn is_same(&self, entity: &Entity, declared: &Declared) -> bool {
         let is_function = matches!(
             entity.get_kind(),
@@ -2116,7 +2139,7 @@ impl Walker<'_> {
         let signature = self.signature(entity, Stop::Function);
         let text = signature.and_then(|s| s.text).unwrap_or_default();
         let known = declared.signature.as_deref().unwrap_or_default();
-        let has_none = |text: &str| !text::may_have_concept(text);
+        let has_none = |text: &str| !text::may_share_usr(text);
         without_spaces(&text) == without_spaces(known) || has_none(&text) && has_none(known)
     }
 
@@ -2130,10 +2153,8 @@ impl Walker<'_> {
             return false;
         }
         let known = self.again.lacking.borrow().get(&usr.0).cloned();
-        let line = entity.get_location().map(|l| l.get_file_location().line);
         if let Some(declared) = known
-            && !line.is_some_and(|l| self.marks.hides(l))
-            && self.raw_comment(entity).is_some()
+            && self.says_here(entity)
             && self.is_same(entity, &declared)
         {
             // It may be that of another item, or of none.
@@ -2143,12 +2164,9 @@ impl Walker<'_> {
                 return true;
             }
             self.again.lacking.borrow_mut().remove(&usr.0);
+            let own = declared.location.as_ref().map(|l| l.file.as_str());
             if let Some(doc) = &mut doc
-                && doc.file.is_none()
-                && declared
-                    .location
-                    .as_ref()
-                    .is_some_and(|l| l.file != self.shown)
+                && own != Some(self.shown)
             {
                 doc.file = Some(self.shown.to_owned());
             }
@@ -2224,7 +2242,8 @@ impl Walker<'_> {
             || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization;
         let usr = entity.get_usr().map(|usr| usr.0);
         let is_opaque = |usr: &String| self.again.opaque.borrow().contains_key(usr);
-        if specialization && !self.says(entity) && !usr.as_ref().is_some_and(is_opaque) {
+        let is_known = usr.as_ref().is_some_and(is_opaque) && text::has_template_head(entity);
+        if specialization && !self.says(entity) && !is_known {
             return None;
         }
         if !entity.is_definition() {
@@ -2254,9 +2273,12 @@ impl Walker<'_> {
         if !specialization {
             full.push(name.map(str::to_owned).or_else(|| entity.get_name())?);
         }
-        // `struct A::B {}` is not where it is written.
+        // `struct A::B {}` is not where it is written. C has no such.
         let mut is_outside = false;
-        if !specialization && entity.get_semantic_parent() != entity.get_lexical_parent() {
+        if !specialization
+            && entity.get_language() != Some(clang::Language::C)
+            && entity.get_semantic_parent() != entity.get_lexical_parent()
+        {
             let own = path_of(entity);
             is_outside = own.len() > full.len();
             if is_outside {
@@ -2268,7 +2290,9 @@ impl Walker<'_> {
             // An earlier header only declares it.
             let mut all = self.again.opaque.borrow_mut();
             let usr = usr.as_ref()?;
-            if all.get(usr)?.declared.lang != self.lang {
+            // In C, that may be written inside of another.
+            let declared = &all.get(usr)?.declared;
+            if declared.lang != self.lang || declared.path != full {
                 return None;
             }
             opaque = all.remove(usr);

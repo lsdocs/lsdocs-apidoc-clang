@@ -944,10 +944,10 @@ pub(crate) fn split_top(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether a concept may constrain the function declared by `text`: it has a
-/// `requires`, an `auto` after a name, or a template parameter that starts
-/// with none of the words for types.
-pub(crate) fn may_have_concept(text: &str) -> bool {
+/// Whether libclang may have one USR for the function declared by `text` and
+/// another: it has an expression, a `requires`, an `auto` after a name, or a
+/// template parameter that starts with none of the words for types.
+pub(crate) fn may_share_usr(text: &str) -> bool {
     let words: Vec<(usize, &str)> = text
         .split(|c| !is_letter(c))
         .filter(|w| !w.is_empty())
@@ -956,7 +956,8 @@ pub(crate) fn may_have_concept(text: &str) -> bool {
     words.iter().enumerate().any(|(i, &(at, word))| {
         let after = text[at + word.len()..].trim_start();
         match word {
-            "requires" => true,
+            "requires" | "decltype" | "sizeof" | "alignof" | "noexcept" | "enable_if"
+            | "enable_if_t" => true,
             "auto" => {
                 let before = text[..at].trim_end();
                 let last = i.checked_sub(1).map(|i| words[i]);

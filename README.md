@@ -309,6 +309,10 @@ its first paragraph and `\copydetails name` the rest.
 
 ## What is left out
 
+An item declared in several headers is documented where the first of them
+in `paths` declares it, with the first comment one has. A class or struct is
+documented where it is defined, if a header does.
+
 What is between `\cond` and `\endcond` is private, be it declarations or
 part of a comment: it is shown only with the setting `private`. The same
 goes for an item with `\private`, and for the text from `\internal` to

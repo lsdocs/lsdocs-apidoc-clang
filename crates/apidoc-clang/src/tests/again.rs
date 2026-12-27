@@ -270,3 +270,110 @@ void g(char);
     assert_eq!(overloads(&found, "g"), ["", ""]);
     assert_eq!(members[2].visibility, Visibility::Private);
 }
+
+#[test]
+fn a_struct_in_c_has_no_other_name() {
+    let a = "\
+struct ev { int type; union { struct key { int code; } key; }; };
+/** Inner. */
+struct inner;
+int use(struct inner *h);
+";
+    let b = "struct outer { struct inner { int x; } i; };\n";
+    let dir = Headers::new("again-c", &[("a.h", a), ("b.h", b)]);
+    let found = dir.extract(json!({"paths": ["a.h", "b.h"]}));
+    let paths = paths(&found);
+    assert!(paths.iter().any(|p| p == "ev::key::code"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains('(')), "{paths:?}");
+    // It is not the one inside another.
+    assert_eq!(docs(&found, "inner"), "Inner.");
+}
+
+#[test]
+fn a_hidden_comment_is_not_that_of_another_declaration() {
+    let a = "void f();\nstruct S { int x; };\n";
+    let secret = "\
+/// \\cond
+int z;
+/** Secret. */
+void f();
+/** Secret. */
+struct S;
+/// \\endcond
+";
+    let plain = "void f();\nstruct S;\n";
+    let including = format!("#include \"_sec.hpp\"\n{plain}");
+    let dir = Headers::new(
+        "again-secret",
+        &[("a.hpp", a), ("_sec.hpp", secret), ("b.hpp", &including)],
+    );
+    let found = dir.extract(json!({"paths": ["a.hpp", "b.hpp"]}));
+    assert_eq!((docs(&found, "f"), docs(&found, "S")), Default::default());
+
+    let both = format!("{secret}{plain}");
+    let found = read("secret-both", &[("a.hpp", a), ("b.hpp", &both)]);
+    assert_eq!((docs(&found, "f"), docs(&found, "S")), Default::default());
+
+    // What is below them is not hidden.
+    let below = "/// \\cond\nint z;\n/// \\endcond\n/// Public.\nvoid f();\n";
+    let found = read("secret-below", &[("a.hpp", a), ("b.hpp", below)]);
+    assert_eq!(docs(&found, "f"), "Public.");
+}
+
+#[test]
+fn templates_that_differ_in_an_expression_are_others() {
+    for (one, other) in [
+        (
+            "template <class T> decltype(T::to_string) show(T v);",
+            "template <class T> decltype(T::name) show(T v);",
+        ),
+        (
+            "template <class T, class = decltype(T::a)> void show(T v);",
+            "template <class T, class = decltype(T::b)> void show(T v);",
+        ),
+        (
+            "template <class T> void show(T v, int (*)[sizeof(T) != 1]);",
+            "template <class T> void show(T v, int (*)[sizeof(T) != 2]);",
+        ),
+    ] {
+        let two = format!("/** Other. */\n{other}\n");
+        let found = read("expressions", &[("a.hpp", one), ("b.hpp", &two)]);
+        let item = find(&found.items, "show");
+        assert_eq!(item.overloads.first().unwrap_or(item).docs, None, "{one}");
+    }
+}
+
+#[test]
+fn definitions_come_where_their_declarations_were() {
+    let a = "\
+class Q { public:
+  int first;
+  /** X. */ struct X;
+  /** Y. */ struct Y;
+  int middle;
+  /** Z. */ struct Z;
+  int last;
+};
+";
+    let b = "\
+#include \"a.hpp\"
+struct Q::Y { int b; };
+struct Q::Z { int c; };
+struct Q::X { int a; };
+";
+    let found = read("order", &[("a.hpp", a), ("b.hpp", b)]);
+    let members = &find(&found.items, "Q").members;
+    let names: Vec<&str> = members.iter().map(Item::name).collect();
+    assert_eq!(names, ["first", "X", "Y", "middle", "Z", "last"]);
+}
+
+#[test]
+fn an_instantiation_defines_nothing() {
+    let template = "template <class T> struct V { int a; };\n";
+    let a = format!("{template}/** VI. */\ntemplate <> struct V<int>;\n");
+    let b = format!("{template}template struct V<int>;\n");
+    let found = read("instance", &[("a.hpp", &a), ("b.hpp", &b)]);
+    let signature = find(&found.items, "V<int>").signature.clone();
+    let text = signature.unwrap().text.unwrap();
+    assert!(text.starts_with("template <>"), "{text}");
+}
