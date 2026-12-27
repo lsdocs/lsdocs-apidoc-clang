@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use clang::diagnostic::Severity as ClangSeverity;
@@ -485,6 +486,18 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
     let mut missing: BTreeSet<String> = BTreeSet::new();
     let mut included: BTreeSet<PathBuf> = BTreeSet::new();
     let total = headers.len();
+    // The names of the headers, by where they are.
+    let mut names = HashMap::new();
+    for header in &headers {
+        names
+            .entry(real(&header.full))
+            .or_insert_with(|| header.shown.clone());
+    }
+    let others = Others {
+        root: plain(root),
+        names,
+        read: RefCell::default(),
+    };
     for (done, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
             return Err("cancelled".to_owned());
@@ -599,6 +612,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 part,
                 obj_c: mode.has_obj_c(),
                 shown: &header.shown,
+                others: &others,
                 source: &source,
                 internal: settings.internal,
                 seen: &mut seen,
@@ -826,6 +840,12 @@ fn labels_in(nodes: &mut [RecordedNode], labels: &BTreeSet<String>) {
             "ref".clone_into(role);
         }
     }
+}
+
+/// `path` without links, in the case it has on disk; as it is if it is not
+/// there.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| plain(path))
 }
 
 /// `path` without `.` and `..`, which need not be there.
@@ -1150,7 +1170,7 @@ impl NamedDoc {
         let mut doc = self.doc;
         if item.docs.is_none() {
             if item.location.as_ref().is_none_or(|l| l.file != self.file) {
-                doc.map = Vec::new();
+                doc.file = Some(self.file);
             }
             doc.set(item);
         } else if let Some(docs) = &mut item.docs
@@ -1262,6 +1282,47 @@ fn text_signature(text: String) -> Signature {
     }
 }
 
+/// The name of a file and its text.
+type NameAndText = (Rc<str>, Rc<str>);
+
+/// The files that hold comments besides the header that is read.
+struct Others {
+    root: PathBuf,
+    /// The names of the headers that are documented, by where they really
+    /// are: an include may name one in another case, or through a link.
+    names: HashMap<PathBuf, String>,
+    /// The names and texts of those read, by the path libclang gives.
+    read: RefCell<HashMap<PathBuf, NameAndText>>,
+}
+
+impl Others {
+    /// The name of `file`: a header's own, or else its path, from the
+    /// project directory if it is in there.
+    fn name(&self, file: &Path) -> String {
+        if let Some(name) = self.names.get(&real(file)) {
+            return name.clone();
+        }
+        let file = plain(file);
+        let file = file.strip_prefix(&self.root).unwrap_or(&file);
+        let name = file.to_string_lossy();
+        match cfg!(windows) {
+            true => name.replace('\\', "/"),
+            false => name.into_owned(),
+        }
+    }
+
+    /// The name and the text of `file`.
+    fn read(&self, file: &File) -> NameAndText {
+        let path = file.get_path();
+        let mut read = self.read.borrow_mut();
+        let known = read.entry(path.clone()).or_insert_with(|| {
+            let text = text::contents(file).unwrap_or_default();
+            (self.name(&path).into(), text.into())
+        });
+        known.clone()
+    }
+}
+
 struct Walker<'a> {
     lang: Lang,
     /// Which of the header's items are its.
@@ -1269,6 +1330,7 @@ struct Walker<'a> {
     /// Whether Objective-C may be in the header.
     obj_c: bool,
     shown: &'a str,
+    others: &'a Others,
     source: &'a str,
     /// The source without what the preprocessor takes from it, all else in
     /// its place.
@@ -1365,7 +1427,9 @@ impl Walker<'_> {
             if doc.is_none() && comment.title.is_empty() {
                 continue;
             }
-            let Doc { text, nodes, map } = doc.unwrap_or_default();
+            let Doc {
+                text, nodes, map, ..
+            } = doc.unwrap_or_default();
             out.push(GroupDocs {
                 name: defined.name.clone(),
                 title: Some(comment.title).filter(|t| !t.is_empty()),
@@ -1387,6 +1451,17 @@ impl Walker<'_> {
     /// and where its runs are in the source, from the comment at
     /// `range` of the file if it is there, that of `of`.
     fn doc(&self, stripped: &str, range: Option<(usize, usize)>, of: Of<'_>) -> Option<Doc> {
+        self.doc_in(self.source, stripped, range, of)
+    }
+
+    /// [`Walker::doc`], of a comment in `source`.
+    fn doc_in(
+        &self,
+        source: &str,
+        stripped: &str,
+        range: Option<(usize, usize)>,
+        of: Of<'_>,
+    ) -> Option<Doc> {
         let read = match self.obj_c {
             true => text::header_doc(stripped),
             false => Cow::Borrowed(stripped),
@@ -1399,11 +1474,12 @@ impl Walker<'_> {
             .borrow_mut()
             .extend(converted.labels.iter().cloned());
         let map = range
-            .map(|range| text::map(self.source, range, of, stripped, self.internal, &converted))
+            .map(|range| text::map(source, range, of, stripped, self.internal, &converted))
             .unwrap_or_default();
         Some(Doc {
             text: converted.docs,
             nodes: converted.nodes,
+            file: None,
             map,
         })
     }
@@ -1414,11 +1490,32 @@ impl Walker<'_> {
         let name = own_name(entity);
         let name = name.as_deref();
         self.took(range, name);
-        self.doc(
-            &text::strip_own(&raw, name, self.internal),
-            range,
-            Of::Item(name),
-        )
+        let stripped = text::strip_own(&raw, name, self.internal);
+        if range.is_none()
+            && let Some((file, text, range)) = self.comment_elsewhere(entity, &raw)
+        {
+            let mut doc = self.doc_in(&text, &stripped, Some(range), Of::Item(name))?;
+            doc.file = Some(file);
+            return Some(doc);
+        }
+        self.doc(&stripped, range, Of::Item(name))
+    }
+
+    /// Where the comment `raw` of `entity` is in another file: its name, its
+    /// text and the range in that.
+    fn comment_elsewhere(
+        &self,
+        entity: &Entity,
+        raw: &str,
+    ) -> Option<(String, Rc<str>, (usize, usize))> {
+        let start = entity.get_comment_range()?.get_start().get_file_location();
+        let file = start.file?;
+        if file.get_offset_location(start.offset).is_in_main_file() {
+            return None;
+        }
+        let (name, text) = self.others.read(&file);
+        let range = comment_range(entity, raw, &text)?;
+        Some((name.to_string(), text, range))
     }
 
     /// The comment of `entity` as written, and where it is in this file, if
@@ -1571,6 +1668,7 @@ impl Walker<'_> {
             Some(doc) => doc.set(item),
             None => {
                 item.docs = None;
+                item.docs_file = None;
                 item.docs_nodes = Vec::new();
                 item.docs_map = Vec::new();
             }
@@ -1580,15 +1678,14 @@ impl Walker<'_> {
     /// Where the comment `raw` of `entity` is in this file: libclang's
     /// range, if this file holds it.
     fn comment_range(&self, entity: &Entity, raw: &str) -> Option<(usize, usize)> {
-        let range = entity.get_comment_range()?;
-        let from = range.get_start().get_file_location().offset as usize;
-        let to = range.get_end().get_file_location().offset as usize;
-        match self.source.get(from..to) {
-            Some(text) if text.replace("\r\n", "\n") == raw.replace("\r\n", "\n") => {
-                Some((from, to))
-            }
-            _ => None,
-        }
+        let start = entity.get_comment_range()?.get_start().get_file_location();
+        // Another file may have the same at the same place.
+        let is_here = start
+            .file
+            .is_some_and(|f| f.get_offset_location(start.offset).is_in_main_file());
+        is_here
+            .then(|| comment_range(entity, raw, self.source))
+            .flatten()
     }
 
     fn location(&self, entity: &Entity) -> Option<Location> {
@@ -2385,6 +2482,8 @@ fn add_lists(items: &mut [Item], title: &str, lists: &mut Lists, of: &dyn Fn(Str
 struct Doc {
     text: String,
     nodes: Vec<RecordedNode>,
+    /// The file it is from, if that is not the one of what it documents.
+    file: Option<String>,
     map: Vec<DocSpan>,
 }
 
@@ -2393,19 +2492,31 @@ impl Doc {
     fn set(self, item: &mut Item) {
         item.docs = Some(self.text);
         item.docs_nodes = self.nodes;
+        item.docs_file = self.file;
         item.docs_map = self.map;
     }
 }
 
-/// Moves `from`'s docs to `into`, with where they are: in `from`'s file,
-/// which then is `into`'s.
+/// Where the comment `raw` of `entity` is in `source`, the text of its file.
+fn comment_range(entity: &Entity, raw: &str, source: &str) -> Option<(usize, usize)> {
+    let range = entity.get_comment_range()?;
+    let from = range.get_start().get_file_location().offset as usize;
+    let to = range.get_end().get_file_location().offset as usize;
+    let text = source.get(from..to)?;
+    (text.replace("\r\n", "\n") == raw.replace("\r\n", "\n")).then_some((from, to))
+}
+
+/// Moves `from`'s docs to `into`, with where they are, if it has any.
 fn take_docs(into: &mut Item, from: &mut Item) {
+    if from.docs.is_none() {
+        return;
+    }
+    let own = into.location.as_ref().map(|l| l.file.as_str());
+    let file = from.file_of_docs().filter(|file| own != Some(*file));
+    into.docs_file = file.map(str::to_owned);
     into.docs = from.docs.take();
     into.docs_nodes = std::mem::take(&mut from.docs_nodes);
     into.docs_map = std::mem::take(&mut from.docs_map);
-    if from.location.as_ref().map(|l| &l.file) != into.location.as_ref().map(|l| &l.file) {
-        into.location = from.location.take();
-    }
 }
 
 /// Whether a record or enum has no name of its own: anonymous, or named
