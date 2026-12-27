@@ -9,7 +9,7 @@ use crate::marks::{may_name, naming};
 use crate::obj_c::is_bracketed;
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
-use clang::{Entity, EntityKind, EntityVisitResult};
+use clang::{Entity, EntityKind, EntityVisitResult, ObjCAttributes, PrintingPolicyFlag};
 use lsdocs_apidoc::docstring::{
     closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
 };
@@ -639,6 +639,110 @@ pub(crate) fn laid_out(
         text: Some(text),
         ..Signature::default()
     }
+}
+
+/// The declaration of `entity` as libclang prints it: for what a macro
+/// declares, which is written nowhere.
+pub(crate) fn printed(entity: &Entity) -> Signature {
+    let printer = entity.get_pretty_printer();
+    printer
+        .set_flag(PrintingPolicyFlag::UseTerseOutput, true)
+        .set_flag(PrintingPolicyFlag::PolishForDeclaration, true);
+    let mut text = printer.print();
+    text.truncate(text.trim_end().trim_end_matches(';').len());
+    // As libclang 10 prints a function with an `auto` parameter.
+    if let Some(rest) = text.strip_prefix("template <>") {
+        text = rest.trim_start().to_owned();
+    }
+    without_repetition(&mut text);
+    // With ARC, clang adds what it takes them for.
+    for word in ["__strong", "__autoreleasing"] {
+        text = text.replace(&format!("{word} "), "").replace(word, "");
+    }
+    if entity.get_kind() == EntityKind::ObjCPropertyDecl {
+        text = property(entity, &text);
+    }
+    // The head of a template is on a line of its own.
+    let mut depths = (0usize, 0usize);
+    let head = text.char_indices().find(|(_, c)| {
+        let (brackets, angles) = &mut depths;
+        match c {
+            '(' | '[' | '{' => *brackets += 1,
+            ')' | ']' | '}' => *brackets = brackets.saturating_sub(1),
+            '<' if *brackets == 0 => *angles += 1,
+            '>' if *brackets == 0 => *angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        *c == '>' && depths == (0, 0)
+    });
+    if let Some((at, _)) = head
+        && text.starts_with("template ")
+        && text[at + 1..].starts_with(' ')
+    {
+        text.replace_range(at + 1..at + 2, "\n");
+    }
+    Signature {
+        text: Some(wrap(&text)),
+        ..Signature::default()
+    }
+}
+
+/// Corrects how libclang 10 prints a function with a condition in its
+/// `noexcept`: `void f() noexcept(truef() noexcept(true)`.
+fn without_repetition(text: &mut String) {
+    let word = " noexcept(";
+    let Some(first) = text.find(word) else {
+        return;
+    };
+    let again = text[first + 1..].rfind(word).map(|at| first + 1 + at);
+    // What is after the first one is the condition, then all from the name.
+    if let Some(again) = again
+        && let Some((condition, _)) = text[again + word.len()..].rsplit_once(')')
+        && let Some(head) = text[first + word.len()..again].strip_prefix(condition)
+        && !head.is_empty()
+        && text[..first].ends_with(head)
+    {
+        text.replace_range(first..again, "");
+    }
+}
+
+/// The declaration of the property `entity` as libclang prints it, with the
+/// attributes that are written only, and the name of a block in it.
+fn property(entity: &Entity, printed: &str) -> String {
+    let written = entity.get_objc_attributes();
+    let is_written = |attribute: &str| {
+        let of = |is: fn(&ObjCAttributes) -> bool| written.as_ref().is_some_and(is);
+        match attribute {
+            "assign" => of(|w| w.assign),
+            "unsafe_unretained" => of(|w| w.unsafe_retained),
+            "strong" => of(|w| w.strong),
+            "readwrite" => of(|w| w.readwrite),
+            "atomic" => of(|w| w.atomic),
+            _ => true,
+        }
+    };
+    let mut attributes = String::new();
+    let mut rest = printed.strip_prefix("@property").unwrap_or(printed);
+    if let Some((said, after)) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        let said: Vec<_> = said
+            .split(", ")
+            .filter(|s| is_written(s))
+            .map(|s| s.replace(" = ", "="))
+            .collect();
+        if !said.is_empty() {
+            attributes = format!(" ({})", said.join(", "));
+        }
+        rest = after;
+    }
+    let mut rest = rest.to_owned();
+    if let Some(name) = entity.get_name()
+        && let Some(block) = rest.find("(^)")
+        && let Some(before) = rest.strip_suffix(&name)
+    {
+        rest = before.trim_end().to_owned();
+        rest.insert_str(block + 2, &name);
+    }
+    format!("@property{attributes}{rest}")
 }
 
 /// Where what is at `at` in `text` is in `laid_out`, which differs from it
