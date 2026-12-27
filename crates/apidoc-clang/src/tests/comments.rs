@@ -92,6 +92,25 @@ inline void S::m(C2 auto x) {}
     let found = dir.extract(json!({"paths": ["a.hpp"], "args": ["-std=c++20"]}));
     assert_eq!(find(&found.items, "a").docs, None);
     assert_eq!(find(&found.items, "S::m").docs, None);
+
+    // Nor that of one in another header.
+    let one = "template <class T> concept C1 = sizeof(T) == 1;\n\
+               template <class T> concept C2 = sizeof(T) == 2;\n\
+               void a(C1 auto x);\ntemplate <C1 T> void b(T x);\n\
+               void c(C1 auto x);\n";
+    let two = "#include \"one.hpp\"\n/// C2 one.\nvoid a(C2 auto x);\n\
+               /// C2 one.\ntemplate <C2 T> void b(T x);\n\
+               /// The same.\nvoid c(C1  auto x);\n";
+    let dir = Headers::new("comments-concepts", &[("one.hpp", one), ("two.hpp", two)]);
+    let found = dir.extract(json!({"paths": ["one.hpp", "two.hpp"], "args": ["-std=c++20"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for name in ["a", "b"] {
+        let item = find(&found.items, name);
+        let first = item.overloads.first().unwrap_or(item);
+        assert_eq!(first.docs, None, "{name}");
+    }
+    let same = find(&found.items, "c").docs.as_deref();
+    assert_eq!(same, Some("The same."));
 }
 
 /// The files the comment of `name` and the item itself are in, and where the
@@ -298,4 +317,119 @@ fn what_has_no_comment_has_no_file_of_one() {
     );
     let found = dir.extract(json!({"paths": ["a.hpp", "b.hpp"]}));
     assert_eq!(find(&found.items, "n").docs_file, None);
+}
+
+#[test]
+fn a_later_header_may_have_the_comment() {
+    let one = "\
+/** Own. */
+void own();
+void g(int); void g(char);
+void g(long);
+template <class T> T most(T a, T b);
+extern int count;
+struct Shape { int size; };
+namespace geo { void draw(); }
+void secret();
+void bare();
+";
+    let two = "\
+/** Not this. */
+void own();
+/** Of the char. */
+void g(char);
+/** Of the long. */
+void g(long);
+/** The greater. */
+template <class T> T most(T a, T b);
+/** How many. */
+extern int count;
+/** A shape. */
+struct Shape;
+/** Around. */
+namespace geo {
+/** Draws. */
+void draw();
+}
+/** \\private */
+void secret();
+void bare();
+";
+    let three = "/** Too late. */\nvoid g(long);\n/** At last. */\nvoid bare();\n";
+    let dir = Headers::new(
+        "comments-later",
+        &[("one.hpp", one), ("two.hpp", two), ("three.hpp", three)],
+    );
+    let found = dir.extract(json!({"paths": ["one.hpp", "two.hpp", "three.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    let docs = |name: &str| find(&found.items, name).docs.clone().unwrap_or_default();
+    assert_eq!(docs("own"), "Own.");
+    let overloads = &find(&found.items, "g").overloads;
+    let of_each: Vec<_> = overloads.iter().map(|o| o.docs.as_deref()).collect();
+    assert_eq!(of_each, [None, Some("Of the char."), Some("Of the long.")]);
+    let from = overloads[1].docs_map[0].source[0] as usize;
+    assert_eq!(overloads[1].file_of_docs(), Some("two.hpp"));
+    assert!(two[from..].starts_with("Of the char."));
+    for (name, text) in [
+        ("most", "The greater."),
+        ("count", "How many."),
+        ("Shape", "A shape."),
+        ("geo::draw", "Draws."),
+    ] {
+        assert_eq!(docs(name), text);
+        let (own, from, at) = places(&found, name);
+        assert_eq!((own.as_str(), from.as_str()), ("one.hpp", "two.hpp"));
+        assert!(two[at..].starts_with(text));
+    }
+    assert_eq!(docs("bare"), "At last.");
+    assert_eq!(places(&found, "bare").1, "three.hpp");
+    let secret = find(&found.items, "secret");
+    assert_eq!(secret.visibility, Visibility::Private);
+}
+
+/// A header with only a declaration may come first: the definition is what is
+/// documented.
+#[test]
+fn a_definition_comes_after_its_commented_declaration() {
+    let forward = "\
+/** A shape. */
+struct Shape;
+/** Not this. */
+template <class T> class Box;
+/** \\private */
+struct Hidden;
+/** Opaque. */
+struct Opaque;
+";
+    let defined = "\
+struct Shape { /** Its size. */ int size; };
+/** A box. */
+template <class T> class Box { public: int size; };
+struct Hidden { int size; };
+";
+    let dir = Headers::new(
+        "comments-forward",
+        &[("fwd.hpp", forward), ("shape.hpp", defined)],
+    );
+    for paths in [["fwd.hpp", "shape.hpp"], ["shape.hpp", "fwd.hpp"]] {
+        let found = dir.extract(json!({"paths": paths}));
+        assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+        let shape = find(&found.items, "Shape");
+        assert_eq!(shape.docs.as_deref(), Some("A shape."));
+        assert_eq!(shape.members.len(), 1);
+        let (own, from, at) = places(&found, "Shape");
+        assert_eq!((own.as_str(), from.as_str()), ("shape.hpp", "fwd.hpp"));
+        assert!(forward[at..].starts_with("A shape."));
+        let of_box = find(&found.items, "Box");
+        assert_eq!(of_box.docs.as_deref(), Some("A box."));
+        assert_eq!(of_box.members.len(), 1);
+        let hidden = find(&found.items, "Hidden");
+        assert_eq!(hidden.visibility, Visibility::Private);
+        assert_eq!(hidden.members.len(), 1);
+        let opaque = find(&found.items, "Opaque");
+        assert_eq!(opaque.docs.as_deref(), Some("Opaque."));
+        // Each once.
+        let all: usize = found.items.iter().map(|h| h.members.len()).sum();
+        assert_eq!(all, 4, "{paths:?}");
+    }
 }
