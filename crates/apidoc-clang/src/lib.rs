@@ -210,7 +210,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "11".to_owned()
+        "12".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {

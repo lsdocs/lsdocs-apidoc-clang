@@ -377,3 +377,47 @@ fn an_instantiation_defines_nothing() {
     let text = signature.unwrap().text.unwrap();
     assert!(text.starts_with("template <>"), "{text}");
 }
+
+/// Of an included header too, and of what is inherited.
+#[test]
+fn a_hidden_comment_is_not_shown_elsewhere() {
+    let secret = "\
+#pragma once
+/// \\cond
+int z;
+/** Secret. */
+void f();
+/** Secret. */
+struct S;
+struct B { /** Secret. */ virtual void run(); };
+/// \\endcond
+struct C {
+  /** \\private
+   * Secret. */
+  virtual void go();
+  /** Open. */
+  virtual void open();
+};
+";
+    let a = "\
+#include \"_sec.hpp\"
+void f();
+struct S { int x; };
+struct D : B, C { void run() override; void go() override; void open() override; };
+";
+    let dir = Headers::new("again-leak", &[("_sec.hpp", secret), ("a.hpp", a)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for name in ["f", "S", "D::run", "D::go"] {
+        assert_eq!(docs(&found, name), "", "{name}");
+        let item = find(&found.items, name);
+        assert_eq!(item.visibility, Visibility::Public, "{name}");
+    }
+    assert_eq!(docs(&found, "D::open"), "Open.");
+
+    // What is hidden keeps its own, for the setting `private`.
+    let found = read("leak-own", &[("_sec.hpp", secret)]);
+    assert_eq!(docs(&found, "f"), "Secret.");
+    assert_eq!(find(&found.items, "f").visibility, Visibility::Private);
+    assert_eq!(docs(&found, "B::run"), "Secret.");
+}

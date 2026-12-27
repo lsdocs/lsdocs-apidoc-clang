@@ -1502,8 +1502,13 @@ impl Again {
     }
 }
 
-/// The name of a file and its text.
-type NameAndText = (Rc<str>, Rc<str>);
+/// A file besides the header that is read.
+struct Other {
+    name: String,
+    text: String,
+    /// The marks in its comments, if there are any that hide lines.
+    marks: Marks,
+}
 
 /// The files that hold comments besides the header that is read.
 struct Others {
@@ -1511,8 +1516,8 @@ struct Others {
     /// The names of the headers that are documented, by where they really
     /// are: an include may name one in another case, or through a link.
     names: HashMap<PathBuf, String>,
-    /// The names and texts of those read, by the path libclang gives.
-    read: RefCell<HashMap<PathBuf, NameAndText>>,
+    /// Those read, by the path libclang gives.
+    read: RefCell<HashMap<PathBuf, Rc<Other>>>,
 }
 
 impl Others {
@@ -1531,13 +1536,21 @@ impl Others {
         }
     }
 
-    /// The name and the text of `file`.
-    fn read(&self, file: &File) -> NameAndText {
+    /// `file`, read once.
+    fn read(&self, file: &File) -> Rc<Other> {
         let path = file.get_path();
         let mut read = self.read.borrow_mut();
         let known = read.entry(path.clone()).or_insert_with(|| {
             let text = text::contents(file).unwrap_or_default();
-            (self.name(&path).into(), text.into())
+            let marks = match text.contains("cond") {
+                true => Marks::read(&text, &[]),
+                false => Marks::default(),
+            };
+            Rc::new(Other {
+                name: self.name(&path),
+                text,
+                marks,
+            })
         });
         known.clone()
     }
@@ -1713,35 +1726,58 @@ impl Walker<'_> {
         self.took(range, name);
         let stripped = text::strip_own(&raw, name, self.internal);
         if range.is_none()
-            && let Some((file, text, range)) = self.comment_elsewhere(entity, &raw)
+            && let Some((file, range)) = self.comment_elsewhere(entity, &raw)
         {
-            let mut doc = self.doc_in(&text, &stripped, Some(range), Of::Item(name))?;
-            doc.file = Some(file);
+            let mut doc = self.doc_in(&file.text, &stripped, Some(range), Of::Item(name))?;
+            doc.file = Some(file.name.clone());
             return Some(doc);
         }
         self.doc(&stripped, range, Of::Item(name))
     }
 
-    /// Where the comment `raw` of `entity` is in another file: its name, its
-    /// text and the range in that.
-    fn comment_elsewhere(
-        &self,
-        entity: &Entity,
-        raw: &str,
-    ) -> Option<(String, Rc<str>, (usize, usize))> {
+    /// Where the comment `raw` of `entity` is in another file: that and the
+    /// range in its text.
+    fn comment_elsewhere(&self, entity: &Entity, raw: &str) -> Option<(Rc<Other>, (usize, usize))> {
         let start = entity.get_comment_range()?.get_start().get_file_location();
         let file = start.file?;
         if file.get_offset_location(start.offset).is_in_main_file() {
             return None;
         }
-        let (name, text) = self.others.read(&file);
-        let range = comment_range(entity, raw, &text)?;
-        Some((name.to_string(), text, range))
+        let file = self.others.read(&file);
+        let range = comment_range(entity, raw, &file.text)?;
+        Some((file, range))
+    }
+
+    /// Whether `entity` is written in lines to leave out.
+    fn is_hidden(&self, entity: &Entity) -> bool {
+        let Some(at) = entity.get_location().map(|l| l.get_expansion_location()) else {
+            return false;
+        };
+        let Some(file) = at.file else {
+            return false;
+        };
+        match file.get_offset_location(at.offset).is_in_main_file() {
+            true => self.marks.hides(at.line),
+            false => self.others.read(&file).marks.hides(at.line),
+        }
     }
 
     /// The comment of `entity` as written, and where it is in this file, if
-    /// it is.
+    /// it is. libclang gives that of another declaration of the same if it
+    /// has none: not if only that is hidden.
     fn raw_comment(&self, entity: &Entity) -> Option<(String, Option<(usize, usize)>)> {
+        let (raw, range) = self.any_comment(entity)?;
+        let is_hidden = match range {
+            Some((_, end)) => self.marks.hides(last_line(self.source, end)),
+            None => self
+                .comment_elsewhere(entity, &raw)
+                .is_some_and(|(file, (_, end))| file.marks.hides(last_line(&file.text, end))),
+        };
+        (!is_hidden || self.is_hidden(entity)).then_some((raw, range))
+    }
+
+    /// [`Walker::raw_comment`], hidden or not.
+    fn any_comment(&self, entity: &Entity) -> Option<(String, Option<(usize, usize)>)> {
         let written = |range: (usize, usize)| {
             let raw = self.source.get(range.0..range.1)?;
             Some((raw.to_owned(), Some(range)))
@@ -2107,16 +2143,7 @@ impl Walker<'_> {
     /// It may be that of another declaration of the same: libclang gives
     /// the first there is, one of an included file too.
     fn says_here(&self, entity: &Entity) -> bool {
-        let line = entity.get_location().map(|l| l.get_file_location().line);
-        if line.is_some_and(|l| self.marks.hides(l)) {
-            return false;
-        }
-        let Some((_, Some((_, end)))) = self.raw_comment(entity) else {
-            return false;
-        };
-        let above = self.source.get(..end).unwrap_or_default().trim_end();
-        let line = above.matches('\n').count() + 1;
-        !self.marks.hides(u32::try_from(line).unwrap_or(u32::MAX))
+        !self.is_hidden(entity) && matches!(self.raw_comment(entity), Some((_, Some(_))))
     }
 
     /// Whether `entity` declares what `declared` does, of the same USR.
@@ -2481,7 +2508,10 @@ impl Walker<'_> {
 
     /// Gives `item` the first doc comment one of `bases` has.
     fn inherit<'tu>(&self, item: &mut Item, mut bases: impl Iterator<Item = Entity<'tu>>) {
-        let found = bases.find_map(|m| Some((self.comment(&m)?, m)));
+        let found = bases.find_map(|m| {
+            let is_shown = !self.is_hidden(&m) && !self.is_private(&m);
+            Some((is_shown.then(|| self.comment(&m))??, m))
+        });
         let Some((mut doc, base)) = found else {
             return;
         };
@@ -2860,6 +2890,12 @@ fn take_docs(into: &mut Item, from: &mut Item) {
     into.docs = from.docs.take();
     into.docs_nodes = std::mem::take(&mut from.docs_nodes);
     into.docs_map = std::mem::take(&mut from.docs_map);
+}
+
+/// The line on which what ends at `end` of `source` does.
+fn last_line(source: &str, end: usize) -> u32 {
+    let above = source.get(..end).unwrap_or_default().trim_end();
+    u32::try_from(above.matches('\n').count() + 1).unwrap_or(u32::MAX)
 }
 
 /// `text` without white space.
