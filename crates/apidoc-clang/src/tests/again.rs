@@ -601,7 +601,7 @@ inline void C::g() {}
     let all = paths(&found);
     assert!(!all.iter().any(|p| p == "f" || p == "g"), "{all:?}");
     assert_eq!(find(&found.items, "A").visibility, Visibility::Private);
-    assert!(all.iter().any(|p| p == "A::B"), "{all:?}");
+    assert_eq!(find(&found.items, "A::B").visibility, Visibility::Private);
     assert_eq!(find(&found.items, "C::g").visibility, Visibility::Private);
 }
 
@@ -622,4 +622,160 @@ fn a_comment_of_its_own_comes_before_that_of_an_included_header() {
     let found = dir.extract(json!({"paths": ["a.hpp"]}));
     assert_eq!(docs(&found, "f"), "Own.");
     assert_eq!(docs(&found, "S"), "Own.");
+}
+
+/// `declarations` in hidden lines.
+fn hide(declarations: &str) -> String {
+    format!("/// \\cond\nextern int z;\n{declarations}\n/// \\endcond\n")
+}
+
+/// How often `name` is there, and how often it is private.
+fn count(found: &Extracted, name: &str) -> (usize, usize) {
+    let all: Vec<_> = found.items.iter().flat_map(Item::walk).collect();
+    let own = all.iter().filter(|i| i.path.join("::") == name);
+    let private = own.clone().filter(|i| i.visibility == Visibility::Private);
+    (own.count(), private.count())
+}
+
+#[test]
+fn a_hidden_definition_leaves_a_visible_opaque_type_alone() {
+    let opaque = "/** Pub. */\nstruct S;\n";
+    let hidden = hide("struct S { int x; };");
+    let one = format!("{opaque}{hidden}struct S;\n");
+    is_shown(&read("three-one", &[("a.hpp", &one)]), "S", "Pub.");
+    let again = [
+        ("a.hpp", opaque),
+        ("b.hpp", &hidden),
+        ("c.hpp", "/** C. */\nstruct S;\n"),
+    ];
+    is_shown(&read("three-again", &again), "S", "Pub.");
+    let defined = [
+        ("a.hpp", opaque),
+        ("b.hpp", &hidden),
+        ("c.hpp", "struct S { int x; };\n"),
+    ];
+    let found = read("three-defined", &defined);
+    is_shown(&found, "S", "Pub.");
+    assert_eq!(find(&found.items, "S").members.len(), 1);
+}
+
+#[test]
+fn a_record_defined_outside_of_hidden_lines_is_as_hidden() {
+    for (nth, comment) in ["", "/** Secret. */ "].into_iter().enumerate() {
+        for (at, own) in ["", "/** Own. */ "].into_iter().enumerate() {
+            let hidden = hide(&format!("int y; {comment}struct D;")).replace("extern ", "");
+            let a = format!("struct C {{\n{hidden}int last;\n}};\n");
+            let b = format!("#include \"a.hpp\"\n{own}struct C::D {{ int x; }};\n");
+            let name = format!("outside-{nth}{at}");
+            let found = read(&name, &[("a.hpp", &a), ("b.hpp", &b)]);
+            assert_eq!(count(&found, "C::D"), (1, 1), "{comment}{own}");
+            let one = read(
+                &format!("{name}-one"),
+                &[("a.hpp", &b.replace("#include \"a.hpp\"\n", &a))],
+            );
+            assert_eq!(count(&one, "C::D"), (1, 1), "{comment}{own}");
+        }
+    }
+}
+
+#[test]
+fn nested_records_of_c_are_shown_with_theirs() {
+    let record =
+        "/** D. */\nstruct D {\n/** B. */\nstruct B { int x; } b;\nunion U { int i; } u;\n};";
+    let headers = [("a.h", &*hide(record)), ("b.h", record)];
+    let dir = Headers::new("again-nested-c", &headers);
+    let found = dir.extract(json!({"paths": ["a.h", "b.h"], "extensions": {"h": "c"}}));
+    assert_eq!(count(&found, "D"), (1, 0));
+    let d = find(&found.items, "D");
+    for name in ["B", "U"] {
+        let nested = d.members.iter().find(|m| m.name() == name).unwrap();
+        assert_eq!(nested.visibility, Visibility::Public);
+        assert_eq!(nested.members.len(), 1);
+    }
+}
+
+#[test]
+fn a_comment_above_attributes_is_its_own() {
+    let header = hide("/** Secret. */ int f();\n/** Secret. */ int g();")
+        + "/** Own. */\n[[nodiscard]] int f();\n/** Own. */\n[[deprecated(\"a[[b]]\")]] [[nodiscard]]\nint g();\n";
+    let found = read("attributes", &[("a.hpp", &header)]);
+    is_shown(&found, "f", "Own.");
+    is_shown(&found, "g", "Own.");
+    let header = "/// \\cond\nextern int z;\nextern \"C\" {\n/** Secret. */\nvoid h();\n}\n\
+                  /// \\endcond\n/** Own. */\nextern \"C\" void h();\n";
+    is_shown(&read("linkage", &[("a.hpp", header)]), "h", "Own.");
+}
+
+#[test]
+fn a_visible_declaration_gives_the_definition_its_comment() {
+    let header =
+        hide("/** Secret. */\nclass W;") + "/** Pub. */\nclass W;\nclass W { public: int x; };\n";
+    is_shown(&read("forward", &[("a.hpp", &header)]), "W", "Pub.");
+}
+
+#[test]
+fn records_and_enums_named_by_a_typedef_are_shown() {
+    for (nth, of) in ["struct {\n  int x;\n}", "enum {\n  A\n}"]
+        .into_iter()
+        .enumerate()
+    {
+        let hidden = hide(&format!("typedef {of} P;"));
+        let visible = format!("/** Pub. */\ntypedef {of} P;\n");
+        for lang in ["c", "cpp"] {
+            let headers = [("a.h", &*hidden), ("b.h", &*visible)];
+            let dir = Headers::new(&format!("again-named-{nth}-{lang}"), &headers);
+            let options = json!({"paths": ["a.h", "b.h"], "extensions": {"h": lang}});
+            let found = dir.extract(options);
+            is_shown(&found, "P", "Pub.");
+        }
+    }
+}
+
+#[test]
+fn a_comment_that_says_nothing_is_not_its_own() {
+    let a = "#include \"_s.hpp\"\n/** Spec. */\ntemplate<> struct S<int> { int a; };\nint b;\n\
+             /** @} */\ntemplate<class T> struct S { int x; };\n\
+             /** Spec. */\ntemplate<> struct Q<int> { int a; };\nint c;\n\
+             /** Own. */\ntemplate<class T> struct Q { int x; };\n";
+    let included = "/** Included. */\ntemplate<class T> struct S;\n\
+                    /** Included. */\ntemplate<class T> struct Q;\n";
+    let dir = Headers::new("again-says-nothing", &[("a.hpp", a), ("_s.hpp", included)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert_eq!(docs(&found, "S"), "Included.");
+    assert_eq!(docs(&found, "Q"), "Own.");
+}
+
+#[test]
+fn no_hidden_declaration_stays_beside_a_visible_one() {
+    let hidden = hide("enum E { A };");
+    let visible = "/** Pub. */\nenum E { A };\n";
+    let last = [("a.hpp", &*hidden), ("b.hpp", &hidden), ("c.hpp", visible)];
+    let first = [("a.hpp", visible), ("b.hpp", &*hidden)];
+    for (name, headers) in [("enum-last", &last[..]), ("enum-first", &first)] {
+        let found = read(name, headers);
+        is_shown(&found, "E", "Pub.");
+        assert_eq!(count(&found, "E::A"), (1, 0));
+    }
+    let (opaque, defined) = (
+        hide("/** Secret. */\nstruct S;"),
+        hide("struct S { int x; };"),
+    );
+    let headers = [
+        ("a.hpp", &*opaque),
+        ("b.hpp", &defined),
+        ("c.hpp", "/** Pub. */\nstruct S;\n"),
+    ];
+    is_shown(&read("records-last", &headers), "S", "Pub.");
+}
+
+#[test]
+fn members_hidden_in_both_stay() {
+    let visible = format!(
+        "struct S {{\n{}int x;\n}};\n",
+        hide("void m();").replace("extern ", "")
+    );
+    let hidden = hide("struct S { void m(); };");
+    let found = read("both-hidden", &[("a.hpp", &hidden), ("b.hpp", &visible)]);
+    assert_eq!(count(&found, "S"), (1, 0));
+    assert_eq!(count(&found, "S::m"), (1, 1));
 }

@@ -2192,6 +2192,35 @@ fn split_punct(word: &str) -> (&str, &str) {
     (&word[..end], &word[end..])
 }
 
+/// Where the attributes (`[[nodiscard]]`) and the linkage (`extern "C"`)
+/// before `offset` of `source` start, which libclang does not take for a
+/// part of what they are of.
+pub(crate) fn before_attributes(source: &str, offset: usize) -> usize {
+    let mut at = offset;
+    while let Some(text) = source.get(..at).map(str::trim_end) {
+        let linkage = ["\"C\"", "\"C++\""]
+            .iter()
+            .find_map(|l| text.strip_suffix(l)?.trim_end().strip_suffix("extern"));
+        let start = linkage.map(str::len).or_else(|| {
+            let mut open = 0usize;
+            let attributes = text.ends_with("]]").then_some(text)?;
+            let (start, _) = attributes.rmatch_indices(['[', ']']).find(|(_, c)| {
+                match *c {
+                    "]" => open += 1,
+                    _ => open = open.saturating_sub(1),
+                }
+                open == 0
+            })?;
+            text[start..].starts_with("[[").then_some(start)
+        });
+        let Some(start) = start else {
+            break;
+        };
+        at = start;
+    }
+    at
+}
+
 /// Where the doc comment that ends just before `offset` of `source` is, with
 /// those directly above it, which libclang joins.
 pub(crate) fn comment_before(source: &str, offset: usize) -> Option<(usize, usize)> {
