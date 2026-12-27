@@ -421,3 +421,69 @@ struct D : B, C { void run() override; void go() override; void open() override;
     assert_eq!(find(&found.items, "f").visibility, Visibility::Private);
     assert_eq!(docs(&found, "B::run"), "Secret.");
 }
+
+/// `f` of `a.hpp`, which includes `_s.hpp`, a header that is not documented.
+fn of_included(name: &str, included: &[u8]) -> Item {
+    let a = "#include \"_s.hpp\"\nvoid f();\n";
+    let dir = Headers::new(&format!("again-{name}"), &[("a.hpp", a)]);
+    std::fs::write(dir.0.join("_s.hpp"), included).unwrap();
+    let found = dir.extract(json!({"paths": ["a.hpp"]}));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    find(&found.items, "f").clone()
+}
+
+#[test]
+fn marks_in_inactive_lines_of_an_included_header_do_not_count() {
+    let open = "#if 0\n/// \\cond\n#else\nint k;\n#endif\n/** Open. */\nvoid f();\n";
+    let docs = of_included("inactive-open", open.as_bytes()).docs;
+    assert_eq!(docs.as_deref(), Some("Open."));
+    let secret = "/// \\cond\n#ifdef NEVER\n/// \\endcond\n#else\nint z;\n\
+                  /** Secret. */\nvoid f();\n/// \\endcond\n#endif\n";
+    assert_eq!(of_included("inactive-end", secret.as_bytes()).docs, None);
+    // All of it is active, whatever a comment says.
+    let active = "#ifndef NEVER\n/// \\cond\nint z;\n/** Secret. */\nvoid f();\n\
+                  /// \\endcond\n#endif\n/*\n#else\n#if 0\n*/\n";
+    assert_eq!(of_included("inactive-none", active.as_bytes()).docs, None);
+}
+
+#[test]
+fn a_hidden_comment_need_not_be_utf_8() {
+    let secret = b"/// \\cond\nint z;\n/** Secr\xe9t. */\nvoid f();\n/// \\endcond\n";
+    assert_eq!(of_included("latin", secret).docs, None);
+}
+
+#[test]
+fn what_is_in_something_private_is_not_inherited() {
+    let header = "\
+/** \\private */
+struct B { /** Secret. */ virtual void run(); };
+/** \\private */
+namespace detail { struct C { /** Secret. */ virtual void go(); }; }
+struct E { /** Open. */ virtual void run(); };
+struct D : B, detail::C, E { void run() override; void go() override; };
+";
+    let found = read("within", &[("a.hpp", header)]);
+    assert_eq!(docs(&found, "D::run"), "Open.");
+    assert_eq!(docs(&found, "D::go"), "");
+
+    let header = "\
+/// \\private
+@protocol P
+/// Secret.
+- (void)draw;
+@end
+@interface Shape <P>
+- (void)draw;
+@end
+";
+    let dir = Headers::new("again-within-objc", &[("a.h", header)]);
+    let found = dir.extract(json!({"paths": ["a.h"], "extensions": {"h": "obj-c"}}));
+    assert_eq!(docs(&found, "Shape::draw"), "");
+}
+
+#[test]
+fn a_hidden_file_comment_is_not_shown() {
+    let header = "/// \\cond\nint z;\n/** \\file\n * Secret. */\n/// \\endcond\nint y;\n";
+    let found = read("file", &[("a.hpp", header)]);
+    assert_eq!(found.items[0].docs, None);
+}
