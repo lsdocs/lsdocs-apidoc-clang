@@ -2201,7 +2201,7 @@ fn before_plain_comments(text: &str) -> &str {
         // Not in a string, such as that of a URL.
         let in_line = || {
             let mut starts = text[line..].match_indices("//").map(|(i, _)| line + i);
-            starts.find(|&at| text[line..at].matches('"').count() % 2 == 0)
+            starts.find(|&at| text[line..at].matches('"').count().is_multiple_of(2))
         };
         let Some(start) = block.or_else(in_line) else {
             return text;
@@ -2231,7 +2231,7 @@ pub(crate) fn before_attributes(source: &str, offset: usize) -> usize {
                 let before = &attributes[..*at];
                 let escapes = before.len() - before.trim_end_matches('\\').len();
                 match *c {
-                    "\"" if escapes % 2 == 0 => in_string = !in_string,
+                    "\"" if escapes.is_multiple_of(2) => in_string = !in_string,
                     "]" if !in_string => open += 1,
                     "[" if !in_string => open = open.saturating_sub(1),
                     _ => {}
