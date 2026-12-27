@@ -9,7 +9,7 @@ use lsdocs_apidoc::{DocNode, Item, ItemKind, RecordedNode, Signature, Visibility
 use lsdocs_apidoc::index::split_name;
 use lsdocs_apidoc_plugin::GroupDocs;
 
-use super::{Lists, Walker, add_lists, in_header, take_docs};
+use super::{Lists, Walker, add_lists, in_header, may_be_concept, take_docs};
 use crate::obj_c::{self, End, Reason};
 use crate::text;
 
@@ -412,7 +412,7 @@ impl Walker<'_> {
             EXTENSION => class.to_owned(),
             _ => name.clone(),
         });
-        let signature = start.and_then(|at| obj_c::signature(entity, &self.active, at));
+        let signature = start.and_then(|at| obj_c::signature(entity, self.active, at));
         let mut item = self.item(entity, kind, full.clone(), signature);
         item.construct = Some(construct.to_owned());
         let children = entity.get_children();
@@ -494,7 +494,7 @@ impl Walker<'_> {
             }
             let mut full = path.to_vec();
             full.push(name);
-            let signature = obj_c::signature(child, &self.active, start);
+            let signature = obj_c::signature(child, self.active, start);
             let mut item = self.item(child, kind, full, signature);
             item.construct = Some(construct.to_owned());
             if item.docs.is_none() {
@@ -524,10 +524,15 @@ impl Walker<'_> {
         let on_some = platforms
             .iter()
             .find(|p| p.deprecated.is_some_and(|version| version.x < 100_000));
-        // clang does not say it of a class template.
+        // clang does not say it of a template of a class, an alias or a
+        // variable.
         let is_template = || {
+            let is_unsaid = matches!(
+                kind,
+                EntityKind::ClassTemplate | EntityKind::TypeAliasTemplateDecl
+            ) || may_be_concept(entity);
             let text = place(entity).and_then(|(start, _)| self.active.get(start..));
-            kind == EntityKind::ClassTemplate && text.is_some_and(obj_c::is_deprecated)
+            is_unsaid && text.is_some_and(|text| obj_c::is_deprecated(text, self.macros))
         };
         if on_some.is_none()
             && entity.get_availability() != Availability::Deprecated
@@ -556,7 +561,7 @@ impl Walker<'_> {
             | EntityKind::ObjCCategoryDecl => {
                 let text = self.active.get(start..)?;
                 let (at, _) = obj_c::begins(text)?;
-                let within = obj_c::why_deprecated(&text[..at], End::Semicolon);
+                let within = obj_c::why_deprecated(&text[..at], End::Semicolon, self.macros);
                 if within.is_some() {
                     return within;
                 }
@@ -568,10 +573,17 @@ impl Walker<'_> {
             | EntityKind::VarDecl
             | EntityKind::FieldDecl
             | EntityKind::EnumConstantDecl => (Some(name), End::Comma),
-            EntityKind::FunctionDecl | EntityKind::ClassTemplate => (Some(start), End::Body),
+            EntityKind::FunctionDecl
+            | EntityKind::FunctionTemplate
+            | EntityKind::Method
+            | EntityKind::Constructor
+            | EntityKind::Destructor
+            | EntityKind::ConversionFunction
+            | EntityKind::Namespace => (Some(start), End::Body),
             _ => (Some(start), End::Semicolon),
         };
-        let after = from.and_then(|from| obj_c::why_deprecated(self.active.get(from..)?, end));
+        let why = |text| obj_c::why_deprecated(text, end, self.macros);
+        let after = from.and_then(|from| why(self.active.get(from..)?));
         let may_be_before = !matches!(
             entity.get_kind(),
             EntityKind::EnumConstantDecl
@@ -587,7 +599,8 @@ impl Walker<'_> {
             let before = self.active.get(..to).filter(|_| may_be_before)?;
             let mut lines = before.rmatch_indices('\n');
             let from = lines.nth(LINES).map_or(0, |(at, _)| at);
-            obj_c::why_deprecated(obj_c::unended(&before[from..]), End::Semicolon)
+            let before = obj_c::unended(&before[from..]);
+            obj_c::why_deprecated(before, End::Semicolon, self.macros)
         })
     }
 

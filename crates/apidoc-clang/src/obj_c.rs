@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use clang::Entity;
 use lsdocs_apidoc::{ItemKind, Param, ParamKind, Signature, Visibility};
 
+use crate::macros::Macros;
 use crate::text::{self, MAX_LINE, Piece};
 
 /// A word of a declaration: a name, a number, or a punctuation mark.
@@ -483,7 +484,7 @@ pub(crate) enum End {
 /// The reason in the attribute or macro that deprecates the declaration
 /// `text` starts with, as Markdown: `Use b.` of
 /// `API_DEPRECATED("Use b.", ios(2.0, 9.0))`.
-pub(crate) fn why_deprecated(text: &str, end: End) -> Option<Reason> {
+pub(crate) fn why_deprecated(text: &str, end: End, macros: &Macros) -> Option<Reason> {
     let mut reader = Reader {
         words: Words { text, at: 0 },
         taken: Vec::new(),
@@ -508,7 +509,9 @@ pub(crate) fn why_deprecated(text: &str, end: End) -> Option<Reason> {
             "(" | "[" | "<" => depth += 1,
             ")" | "]" | ">" => depth = depth.saturating_sub(1),
             "}" => break,
-            name if name.to_lowercase().contains("deprecated") && reader.is_next("(") => {
+            name if (name.to_lowercase().contains("deprecated") || macros.deprecates(name))
+                && reader.is_next("(") =>
+            {
                 let from = reader.taken.len();
                 reader.take_group("(");
                 let given = reader.taken[from..].iter().map(|w| w.text);
@@ -706,7 +709,7 @@ pub(crate) fn after_type_words(text: &str) -> HashSet<&str> {
 
 /// Whether an attribute deprecates the declaration `text` starts with,
 /// before its body.
-pub(crate) fn is_deprecated(text: &str) -> bool {
+pub(crate) fn is_deprecated(text: &str, macros: &Macros) -> bool {
     let mut depth = 0usize;
     for word in (Words { text, at: 0 }) {
         match word.text {
@@ -714,6 +717,7 @@ pub(crate) fn is_deprecated(text: &str) -> bool {
             ")" | "]" => depth = depth.saturating_sub(1),
             "{" | ";" if depth == 0 => break,
             "deprecated" | "__deprecated__" if depth > 1 => return true,
+            name if macros.deprecates(name) => return true,
             _ => {}
         }
     }

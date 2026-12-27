@@ -525,3 +525,41 @@ struct Plain { /** \\copydoc S::S */ Plain(int a); };
         "{found:?}"
     );
 }
+
+/// Libraries that compilers without concepts read too write `requires` so.
+#[test]
+fn requires_from_macros() {
+    let config = "#define LIB_REQ requires\n#define LIB_ALSO LIB_REQ\n";
+    let header = "\
+#include \"config.hpp\"
+#define REQ requires
+#define HAS_ADD requires(T t) { t + t; }
+#define API
+template <class T> concept C = true;
+template <class T> REQ REQ(T x) { x + 1; } int a(T t);
+template <class T> REQ C<T> && REQ(T x) { x + 1; } int b(T t) { return 1; }
+template <class T> LIB_REQ LIB_REQ(T x) { x + 1; } struct D { int x; };
+template <class T> LIB_ALSO LIB_ALSO(T x) { x + 1; } int e(T t);
+template <class T> int f(T t) REQ REQ { t + 1; };
+template <class T> REQ HAS_ADD int g(T t) { return 1; }
+template <class T> REQ C<T> API int h(T t) { return 1; }
+";
+    let dir = Headers::new(
+        "requires-macros",
+        &[("s.hpp", header), ("config.hpp", config)],
+    );
+    let found = dir.extract(json!({"paths": ["s.hpp"]}));
+    let shown = |path: &str| sig(Lang::Cpp, &found.items, path).replace('\n', " ");
+    assert_eq!(
+        ["a", "b", "D", "e", "f", "g", "h"].map(shown),
+        [
+            "template <class T> REQ REQ(T x) { x + 1; } int a(T t)",
+            "template <class T> REQ C<T> && REQ(T x) { x + 1; } int b(T t)",
+            "template <class T> LIB_REQ LIB_REQ(T x) { x + 1; } struct D",
+            "template <class T> LIB_ALSO LIB_ALSO(T x) { x + 1; } int e(T t)",
+            "template <class T> int f(T t) REQ REQ { t + 1; }",
+            "template <class T> REQ HAS_ADD int g(T t)",
+            "template <class T> REQ C<T> API int h(T t)",
+        ]
+    );
+}

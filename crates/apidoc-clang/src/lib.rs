@@ -87,6 +87,9 @@
 //!   are between `\cond` and `\endcond`. Overloads are one item with the
 //!   signature and the comment of each; those that are private are left
 //!   out.
+//!   What an attribute deprecates (`[[deprecated("Use f.")]]`, or a macro
+//!   that stands for one) is marked so, with the reason, and its signature
+//!   does not show that attribute.
 //! - **Doc comments** (`/** */`, `///`, `//!`, `///<`) are Doxygen's
 //!   (`doc_style = "doxygen"`): Markdown by default, with `\param`,
 //!   `\return`, `\throws` and the like as sections and Doxygen's markup
@@ -143,6 +146,7 @@
 //! or `obj-c`).
 
 mod extract;
+mod macros;
 mod marks;
 mod obj_c;
 mod overloads;
@@ -203,7 +207,7 @@ impl Family for Clang {
     /// Which extraction this is: bumped when it finds more in the same
     /// headers.
     fn cache_key(&self) -> String {
-        "7".to_owned()
+        "8".to_owned()
     }
 
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
