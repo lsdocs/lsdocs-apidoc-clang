@@ -779,3 +779,84 @@ fn members_hidden_in_both_stay() {
     assert_eq!(count(&found, "S"), (1, 0));
     assert_eq!(count(&found, "S::m"), (1, 1));
 }
+
+#[test]
+fn what_is_declared_visibly_in_its_scope_too_is_visible() {
+    for (nth, (secret, public)) in [
+        ("", "/** Pub. */ "),
+        ("/** Secret. */ ", "/** Pub. */ "),
+        ("/** Secret. */ ", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for head in ["", "template<class T> "] {
+            let hidden = hide(&format!("{secret}{head}struct E;"));
+            let visible = format!("{public}{head}struct E;\n");
+            let own = if public.is_empty() {
+                "/** Pub. */ "
+            } else {
+                ""
+            };
+            let defined = format!("{own}{head}struct n::E {{ int x; }};\n");
+            let a = format!("namespace n {{\n{hidden}{visible}}}\n");
+            let b = format!("#include \"a.hpp\"\n{defined}");
+            let name = format!("scope-{nth}-{}", head.len());
+            for found in [
+                read(
+                    &format!("{name}-one"),
+                    &[("a.hpp", &format!("{a}{defined}"))],
+                ),
+                read(&format!("{name}-two"), &[("a.hpp", &a), ("b.hpp", &b)]),
+            ] {
+                is_shown(&found, "n::E", "Pub.");
+                assert_eq!(find(&found.items, "n::E").members.len(), 1, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_hidden_definition_declares_is_not_shown_outside_of_it() {
+    let a = "/** Pub. */\nstruct S;\n";
+    let outside =
+        "/** Secret. */\ninline void S::m() {}\ninline int S::st = 1;\nstruct S::N { int y; };\n";
+    let b = hide("struct S { void m(); static int st; struct N; };") + outside;
+    let one = read("dropped-one", &[("a.hpp", &format!("{a}{b}"))]);
+    let two = read("dropped-two", &[("a.hpp", a), ("b.hpp", &b)]);
+    for found in [one, two] {
+        is_shown(&found, "S", "Pub.");
+        let all = paths(&found);
+        let of_it = ["m", "st", "N", "S::m", "S::st", "S::N", "S::N::y"];
+        assert!(!all.iter().any(|p| of_it.contains(&p.as_str())), "{all:?}");
+    }
+    let c = "struct S { void m(); static int st; };\n/** Of m. */\ninline void S::m() {}\n";
+    let found = read(
+        "dropped-three",
+        &[("a.hpp", a), ("b.hpp", &b), ("c.hpp", c)],
+    );
+    is_shown(&found, "S::m", "Of m.");
+    is_shown(&found, "S::st", "");
+}
+
+#[test]
+fn attributes_may_hold_strings_and_have_comments() {
+    for (nth, attributes) in [
+        r#"[[deprecated("x ] y")]]"#,
+        r#"[[deprecated("x [[ y")]]"#,
+        r#"[[deprecated("a\"]")]] [[nodiscard]]"#,
+        "[[nodiscard]] /* why ]] */",
+        "[[nodiscard]] // why\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let header =
+            hide("/** Secret. */ int f();") + &format!("/** Own. */\n{attributes} int f();\n");
+        is_shown(
+            &read(&format!("strings-{nth}"), &[("a.hpp", &header)]),
+            "f",
+            "Own.",
+        );
+    }
+}

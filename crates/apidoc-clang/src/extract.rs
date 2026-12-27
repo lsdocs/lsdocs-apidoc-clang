@@ -1409,6 +1409,12 @@ struct Again {
     visible: RefCell<HashMap<String, Declared>>,
     /// The hidden ones of those, which are not kept.
     shown: RefCell<Vec<Declared>>,
+    /// The records that visible lines declare in their scope, item or not,
+    /// by USR.
+    declared: RefCell<HashSet<String>>,
+    /// What is in hidden definitions that are not kept, by USR: what is
+    /// written outside of those is not kept either.
+    dropped: RefCell<HashSet<String>>,
 }
 
 impl Again {
@@ -2342,6 +2348,10 @@ impl Walker<'_> {
         let Some(usr) = entity.get_usr() else {
             return false;
         };
+        if is_outside(entity) && self.again.dropped.borrow().contains(&usr.0) {
+            self.again_says(entity);
+            return true;
+        }
         if self.seen.insert(usr.0.clone()) || self.shows(entity) || self.stays_hidden(entity) {
             return false;
         }
@@ -2443,6 +2453,12 @@ impl Walker<'_> {
         let specialization = entity.get_template().is_some()
             || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization;
         let usr = entity.get_usr().map(|usr| usr.0);
+        if let Some(usr) = &usr
+            && !is_outside(entity)
+            && !self.is_hidden(entity)
+        {
+            self.again.declared.borrow_mut().insert(usr.clone());
+        }
         let is_opaque = |usr: &String| self.again.opaque.borrow().contains_key(usr);
         let is_known = usr.as_ref().is_some_and(is_opaque) && text::has_template_head(entity);
         if specialization && !self.says(entity) && !is_known {
@@ -2503,6 +2519,7 @@ impl Walker<'_> {
             let usr = usr.as_ref()?;
             // A visible one is not defined by what is hidden.
             if self.is_hidden(entity) && self.again.visible.borrow().contains_key(usr) {
+                usrs_within(entity, &mut self.again.dropped.borrow_mut());
                 return None;
             }
             // In C, that may be written inside of another.
@@ -2529,7 +2546,12 @@ impl Walker<'_> {
         let sig = text::declaration(entity, Stop::Body, self.macros);
         let mut item = self.item(entity, kind, full.clone(), sig);
         // It is as hidden as in its scope.
-        if is_outside && self.is_hidden(&entity.get_canonical_entity()) {
+        if is_outside
+            && self.is_hidden(&entity.get_canonical_entity())
+            && !usr
+                .as_ref()
+                .is_some_and(|usr| self.again.declared.borrow().contains(usr))
+        {
             item.visibility = Visibility::Private;
         }
         item.bases = entity
@@ -2881,6 +2903,16 @@ pub(crate) fn in_header(entity: &Entity) -> bool {
         .get_location()
         .is_some_and(|name| name.is_in_main_file())
         || entity.is_in_main_file()
+}
+
+/// Puts the USRs of what `record` declares, at any depth, in `out`.
+fn usrs_within(record: &Entity, out: &mut HashSet<String>) {
+    for child in record.get_children() {
+        if child.is_declaration() {
+            out.extend(child.get_usr().map(|usr| usr.0));
+            usrs_within(&child, out);
+        }
+    }
 }
 
 /// Whether `entity` is written outside of the scope it is in (`void A::f()
