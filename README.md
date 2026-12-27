@@ -307,6 +307,10 @@ is a warning.
 `\copydoc name` puts in the documentation of another item, `\copybrief name`
 its first paragraph and `\copydetails name` the rest.
 
+An item declared in several headers is documented where the first of them
+in `paths` declares it, with the first comment one has. A class or struct is
+documented where it is defined, if a header does.
+
 ## What is left out
 
 What is between `\cond` and `\endcond` is private, be it declarations or

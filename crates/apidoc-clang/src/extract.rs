@@ -498,6 +498,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         names,
         read: RefCell::default(),
     };
+    let again = Again::default();
     for (done, header) in headers.into_iter().enumerate() {
         if run.cancelled() {
             return Err("cancelled".to_owned());
@@ -613,6 +614,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 obj_c: mode.has_obj_c(),
                 shown: &header.shown,
                 others: &others,
+                again: &again,
                 source: &source,
                 internal: settings.internal,
                 seen: &mut seen,
@@ -743,6 +745,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
             .looked_for
             .push(file.to_string_lossy().replace('\\', "/"));
     }
+    again.settle(&mut found.items);
     merge_namespaces(&mut found.items);
     obj_c::settle(&mut found.items);
     // What was in it may be in a class of another header now.
@@ -1282,6 +1285,223 @@ fn text_signature(text: String) -> Signature {
     }
 }
 
+/// Where an item is that a declaration gave.
+#[derive(Clone)]
+struct Declared {
+    lang: Lang,
+    kind: ItemKind,
+    location: Option<Location>,
+    path: Vec<String>,
+    signature: Option<String>,
+}
+
+impl Declared {
+    fn of(item: &Item, lang: Lang) -> Self {
+        let signature = item.signature.as_ref();
+        Self {
+            lang,
+            kind: item.kind.clone(),
+            location: item.location.clone(),
+            path: item.path.clone(),
+            signature: signature.and_then(|s| s.text.clone()),
+        }
+    }
+
+    /// The members among those of `headers` that hold it, and its place in
+    /// those.
+    fn find<'i>(&self, headers: &'i mut [Item]) -> Option<(&'i mut Vec<Item>, usize)> {
+        let file = self.location.as_ref().map(|l| &l.file);
+        let mut headers = headers.iter_mut().filter(|h| {
+            h.domain.as_deref() == Some(self.lang.domain())
+                && h.location.as_ref().map(|l| &l.file) == file
+        });
+        headers.find_map(|h| self.find_in(&mut h.members))
+    }
+
+    fn find_in<'i>(&self, items: &'i mut Vec<Item>) -> Option<(&'i mut Vec<Item>, usize)> {
+        let is_here = |i: &Item| i.path == self.path && self.declaration(i).is_some();
+        if let Some(at) = items.iter().position(is_here) {
+            return Some((items, at));
+        }
+        let mut within = items.iter_mut().filter(|i| !i.members.is_empty());
+        within.find_map(|i| self.find_in(&mut i.members))
+    }
+
+    /// Which of `item`'s declarations it is: 0 is `item` itself, and then
+    /// its overloads are. Several may be on one line.
+    fn declaration(&self, item: &Item) -> Option<usize> {
+        let skipped = usize::from(!item.overloads.is_empty());
+        let on_line = item.declarations().enumerate().skip(skipped);
+        let on_line: Vec<_> = on_line
+            .filter(|(_, d)| d.location == self.location && d.kind == self.kind)
+            .collect();
+        let text = |d: &Item| d.signature.as_ref().and_then(|s| s.text.clone());
+        let same = on_line.iter().find(|(_, d)| text(d) == self.signature);
+        // Its signature may have changed since.
+        let only = on_line.first().filter(|_| on_line.len() == 1);
+        same.or(only).map(|(at, _)| *at)
+    }
+
+    /// Its item among `headers`, and which of that's declarations it is.
+    fn find_mut<'i>(&self, headers: &'i mut [Item]) -> Option<(&'i mut Item, usize)> {
+        let (items, at) = self.find(headers)?;
+        let item = &mut items[at];
+        let nth = self.declaration(item)?;
+        Some((item, nth))
+    }
+
+    fn take(&self, headers: &mut [Item]) -> Option<(Item, usize)> {
+        let (items, at) = self.find(headers)?;
+        Some((items.remove(at), at))
+    }
+}
+
+/// The namespace or type of the domain of `lang` at `path` in `headers`: the
+/// one in `file` if there are several.
+fn scope_at<'i>(
+    headers: &'i mut [Item],
+    lang: Lang,
+    path: &[String],
+    file: Option<&str>,
+) -> Option<&'i mut Item> {
+    fn within<'i>(items: &'i mut [Item], path: &[String]) -> Option<&'i mut Item> {
+        for item in items {
+            if item.path == path && !item.kind.is_callable() {
+                return Some(item);
+            }
+            if path.starts_with(&item.path)
+                && let Some(found) = within(&mut item.members, path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let is_own = |h: &Item| h.location.as_ref().map(|l| l.file.as_str()) == file;
+    let mut headers: Vec<&mut Item> = headers
+        .iter_mut()
+        .filter(|h| h.domain.as_deref() == Some(lang.domain()))
+        .collect();
+    headers.sort_by_key(|h| !is_own(h));
+    let mut headers = headers.into_iter();
+    headers.find_map(|h| within(&mut h.members, path))
+}
+
+/// A record that is only declared.
+struct Opaque {
+    declared: Declared,
+    /// Whether its comment says something.
+    says: bool,
+}
+
+/// What later headers say of what an earlier one declares: an item is what
+/// its first declaration gives.
+#[derive(Default)]
+struct Again {
+    /// The items without a comment of their own, by USR.
+    lacking: RefCell<HashMap<String, Declared>>,
+    /// The comments of later declarations of those, and whether they make
+    /// the item private.
+    comments: RefCell<Vec<(Declared, Option<Doc>, bool)>>,
+    /// The records only declared so far, by USR.
+    opaque: RefCell<HashMap<String, Opaque>>,
+    /// Those, with the definition a later header has.
+    defined: RefCell<Vec<(Declared, Declared)>>,
+    /// The records defined outside their scopes (`struct A::B {}`).
+    outside: RefCell<Vec<Declared>>,
+}
+
+impl Again {
+    /// Puts it into the items of `headers`.
+    fn settle(self, headers: &mut [Item]) {
+        for (declared, doc, private) in self.comments.into_inner() {
+            let Some((item, nth)) = declared.find_mut(headers) else {
+                continue;
+            };
+            let one = match nth {
+                0 => &mut *item,
+                nth => &mut item.overloads[nth - 1],
+            };
+            // What it has now is inherited.
+            if let Some(doc) = doc {
+                doc.set(one);
+            }
+            if private {
+                one.visibility = Visibility::Private;
+            }
+            // A set of overloads is as public as the most public one.
+            let is_private = |i: &Item| i.visibility == Visibility::Private;
+            if private && item.overloads.iter().all(is_private) {
+                item.visibility = Visibility::Private;
+            }
+        }
+        // Where the declarations were of those defined.
+        let mut places = HashMap::new();
+        let defined = self.defined.into_inner();
+        for (opaque, definition) in &defined {
+            if let Some((_, at)) = opaque.find(headers) {
+                places.insert(definition.path.clone(), (opaque.location.clone(), at));
+            }
+        }
+        for (opaque, definition) in &defined {
+            Self::define(opaque, definition, headers);
+        }
+        // Each is put where it was if those before it are there again.
+        let mut outside = self.outside.into_inner();
+        outside.sort_by_key(|d| places.get(&d.path).map_or(usize::MAX, |(_, at)| *at));
+        for declared in outside {
+            let Some((_, scope)) = declared.path.split_last() else {
+                continue;
+            };
+            let (location, at) = match places.remove(&declared.path) {
+                Some((location, at)) => (location, Some(at)),
+                None => (declared.location.clone(), None),
+            };
+            let file = location.as_ref().map(|l| l.file.as_str());
+            let is_free = scope_at(headers, declared.lang, scope, file).is_some_and(|scope| {
+                let mut members = scope.members.iter();
+                !members.any(|m| m.path == declared.path && m.kind == declared.kind)
+            });
+            if is_free
+                && let Some((item, _)) = declared.take(headers)
+                && let Some(scope) = scope_at(headers, declared.lang, scope, file)
+            {
+                let end = scope.members.len();
+                scope.members.insert(at.map_or(end, |at| at.min(end)), item);
+            }
+        }
+    }
+
+    /// Has the item of `definition` in place of that of `opaque`, unless
+    /// only the definition is hidden.
+    fn define(opaque: &Declared, definition: &Declared, headers: &mut [Item]) -> Option<()> {
+        let is_private = |found: Option<(&mut Item, usize)>| {
+            found.map(|(item, _)| item.visibility == Visibility::Private)
+        };
+        let was_hidden = is_private(opaque.find_mut(headers))?;
+        let is_hidden = is_private(definition.find_mut(headers))?;
+        if is_hidden && !was_hidden {
+            definition.take(headers);
+            return None;
+        }
+        let (mut known, _) = opaque.take(headers)?;
+        let (item, _) = definition.find_mut(headers)?;
+        if item.docs.is_none() {
+            take_docs(item, &mut known);
+            if was_hidden {
+                item.visibility = Visibility::Private;
+            }
+        }
+        for group in known.groups {
+            if !item.groups.contains(&group) {
+                item.groups.push(group);
+            }
+        }
+        item.deprecated = item.deprecated.take().or(known.deprecated);
+        Some(())
+    }
+}
+
 /// The name of a file and its text.
 type NameAndText = (Rc<str>, Rc<str>);
 
@@ -1331,6 +1551,7 @@ struct Walker<'a> {
     obj_c: bool,
     shown: &'a str,
     others: &'a Others,
+    again: &'a Again,
     source: &'a str,
     /// The source without what the preprocessor takes from it, all else in
     /// its place.
@@ -1882,12 +2103,79 @@ impl Walker<'_> {
                 })
     }
 
-    /// Whether the entity was documented already (a redeclaration).
-    fn seen(&mut self, entity: &Entity) -> bool {
-        match entity.get_usr() {
-            Some(usr) => !self.seen.insert(usr.0),
-            None => false,
+    /// Whether `entity` has a comment in this header, and neither is hidden.
+    /// It may be that of another declaration of the same: libclang gives
+    /// the first there is, one of an included file too.
+    fn says_here(&self, entity: &Entity) -> bool {
+        let line = entity.get_location().map(|l| l.get_file_location().line);
+        if line.is_some_and(|l| self.marks.hides(l)) {
+            return false;
         }
+        let Some((_, Some((_, end)))) = self.raw_comment(entity) else {
+            return false;
+        };
+        let above = self.source.get(..end).unwrap_or_default().trim_end();
+        let line = above.matches('\n').count() + 1;
+        !self.marks.hides(u32::try_from(line).unwrap_or(u32::MAX))
+    }
+
+    /// Whether `entity` declares what `declared` does, of the same USR.
+    /// Function templates that differ in a concept or an expression can have
+    /// one, and so can functions with an `auto` parameter: with such, those
+    /// are the same if they are written so.
+    fn is_same(&self, entity: &Entity, declared: &Declared) -> bool {
+        let is_function = matches!(
+            entity.get_kind(),
+            EntityKind::FunctionDecl | EntityKind::Method | EntityKind::Constructor
+        );
+        let is_sure = match entity.get_kind() {
+            EntityKind::FunctionTemplate => false,
+            _ if is_function => entity.get_range().is_some(),
+            _ => true,
+        };
+        if is_sure {
+            return true;
+        }
+        let signature = self.signature(entity, Stop::Function);
+        let text = signature.and_then(|s| s.text).unwrap_or_default();
+        let known = declared.signature.as_deref().unwrap_or_default();
+        let has_none = |text: &str| !text::may_share_usr(text);
+        without_spaces(&text) == without_spaces(known) || has_none(&text) && has_none(known)
+    }
+
+    /// Whether the entity was documented already (a redeclaration). If that
+    /// has no comment, it gets the first one of these.
+    fn seen(&mut self, entity: &Entity) -> bool {
+        let Some(usr) = entity.get_usr() else {
+            return false;
+        };
+        if self.seen.insert(usr.0.clone()) {
+            return false;
+        }
+        let known = self.again.lacking.borrow().get(&usr.0).cloned();
+        if let Some(declared) = known
+            && self.says_here(entity)
+            && self.is_same(entity, &declared)
+        {
+            // It may be that of another item, or of none.
+            let mut doc = self.comment(entity);
+            let private = self.is_private(entity);
+            if doc.is_none() && !private {
+                return true;
+            }
+            self.again.lacking.borrow_mut().remove(&usr.0);
+            let own = declared.location.as_ref().map(|l| l.file.as_str());
+            if let Some(doc) = &mut doc
+                && own != Some(self.shown)
+            {
+                doc.file = Some(self.shown.to_owned());
+            }
+            self.again
+                .comments
+                .borrow_mut()
+                .push((declared, doc, private));
+        }
+        true
     }
 
     /// The common parts of an item.
@@ -1937,6 +2225,13 @@ impl Walker<'_> {
             item.visibility = Visibility::Private;
         }
         item.groups = line.map(|l| self.marks.groups(l)).unwrap_or_default();
+        if item.docs.is_none()
+            && !self.is_private(entity)
+            && let Some(usr) = entity.get_usr()
+        {
+            let mut lacking = self.again.lacking.borrow_mut();
+            lacking.insert(usr.0, Declared::of(&item, self.lang));
+        }
         item
     }
 
@@ -1945,10 +2240,18 @@ impl Walker<'_> {
     fn record(&mut self, entity: &Entity, path: &[String], name: Option<&str>) -> Option<Item> {
         let specialization = entity.get_template().is_some()
             || entity.get_kind() == EntityKind::ClassTemplatePartialSpecialization;
-        if specialization && !self.says(entity) {
+        let usr = entity.get_usr().map(|usr| usr.0);
+        let is_opaque = |usr: &String| self.again.opaque.borrow().contains_key(usr);
+        let is_known = usr.as_ref().is_some_and(is_opaque) && text::has_template_head(entity);
+        if specialization && !self.says(entity) && !is_known {
             return None;
         }
         if !entity.is_definition() {
+            // It may say more of what is documented.
+            if usr.as_ref().is_some_and(|usr| self.seen.contains(usr)) {
+                self.seen(entity);
+                return None;
+            }
             // A declaration: documented if it is all there is (an opaque
             // type) and it says something.
             let has_definition = entity.get_definition().is_some();
@@ -1970,8 +2273,29 @@ impl Walker<'_> {
         if !specialization {
             full.push(name.map(str::to_owned).or_else(|| entity.get_name())?);
         }
+        // `struct A::B {}` is not where it is written. C has no such.
+        let mut is_outside = false;
+        if !specialization
+            && entity.get_language() != Some(clang::Language::C)
+            && entity.get_semantic_parent() != entity.get_lexical_parent()
+        {
+            let own = path_of(entity);
+            is_outside = own.len() > full.len();
+            if is_outside {
+                full = own;
+            }
+        }
+        let mut opaque = None;
         if self.seen(entity) {
-            return None;
+            // An earlier header only declares it.
+            let mut all = self.again.opaque.borrow_mut();
+            let usr = usr.as_ref()?;
+            // In C, that may be written inside of another.
+            let declared = &all.get(usr)?.declared;
+            if declared.lang != self.lang || declared.path != full {
+                return None;
+            }
+            opaque = all.remove(usr);
         }
         let kind = match entity.get_kind() {
             EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization => {
@@ -1996,6 +2320,25 @@ impl Walker<'_> {
             self.scoped(entity, &full);
             item.members = self.members(entity, &full, true);
             ungroup(&mut item.members, &item.groups);
+            let declared = Declared::of(&item, self.lang);
+            if let Some(opaque) = opaque {
+                if opaque.says
+                    && let Some(usr) = &usr
+                {
+                    self.again.lacking.borrow_mut().remove(usr);
+                }
+                let both = (opaque.declared, declared.clone());
+                self.again.defined.borrow_mut().push(both);
+            }
+            if is_outside {
+                self.again.outside.borrow_mut().push(declared);
+            }
+        } else if let Some(usr) = usr {
+            let opaque = Opaque {
+                declared: Declared::of(&item, self.lang),
+                says: item.docs.is_some() || self.is_private(entity),
+            };
+            self.again.opaque.borrow_mut().insert(usr, opaque);
         }
         Some(item)
     }
@@ -2517,6 +2860,11 @@ fn take_docs(into: &mut Item, from: &mut Item) {
     into.docs = from.docs.take();
     into.docs_nodes = std::mem::take(&mut from.docs_nodes);
     into.docs_map = std::mem::take(&mut from.docs_map);
+}
+
+/// `text` without white space.
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// Whether a record or enum has no name of its own: anonymous, or named
