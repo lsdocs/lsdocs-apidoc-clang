@@ -9,7 +9,7 @@ use crate::marks::{may_name, naming};
 use crate::obj_c::is_bracketed;
 use clang::source::{SourceLocation, SourceRange};
 use clang::token::TokenKind;
-use clang::{Entity, EntityKind, EntityVisitResult};
+use clang::{Entity, EntityKind, EntityVisitResult, PrintingPolicyFlag};
 use lsdocs_apidoc::docstring::{
     closes, fence, is_name, is_url, leaves_item, list_content, without_parameters,
 };
@@ -637,6 +637,55 @@ pub(crate) fn laid_out(
     Signature {
         links: links.collect(),
         text: Some(text),
+        ..Signature::default()
+    }
+}
+
+/// The declaration of `entity` as libclang prints it: for what a macro
+/// declares, which is written nowhere.
+pub(crate) fn printed(entity: &Entity) -> Signature {
+    let printer = entity.get_pretty_printer();
+    printer
+        .set_flag(PrintingPolicyFlag::UseTerseOutput, true)
+        .set_flag(PrintingPolicyFlag::PolishForDeclaration, true);
+    let text = printer.print();
+    let mut text = text.trim().trim_end_matches(';').to_owned();
+    if let Some(rest) = text.strip_prefix("@property(")
+        && let Some((said, rest)) = rest.split_once(')')
+    {
+        // It prints the defaults too: both of these are one.
+        let is_default = said.contains("assign") && said.contains("unsafe_unretained");
+        let said: Vec<&str> = said
+            .split(", ")
+            .filter(|s| !matches!(*s, "readwrite" | "atomic"))
+            .filter(|s| !(is_default && matches!(*s, "assign" | "unsafe_unretained")))
+            .collect();
+        text = match said.is_empty() {
+            true => format!("@property{rest}"),
+            false => format!("@property ({}){rest}", said.join(", ")),
+        };
+    }
+    // The head of a template is on a line of its own.
+    let mut depths = (0usize, 0usize);
+    let head = text.char_indices().find(|(_, c)| {
+        let (brackets, angles) = &mut depths;
+        match c {
+            '(' | '[' | '{' => *brackets += 1,
+            ')' | ']' | '}' => *brackets = brackets.saturating_sub(1),
+            '<' if *brackets == 0 => *angles += 1,
+            '>' if *brackets == 0 => *angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        *c == '>' && depths == (0, 0)
+    });
+    if let Some((at, _)) = head
+        && text.starts_with("template ")
+        && text[at + 1..].starts_with(' ')
+    {
+        text.replace_range(at + 1..at + 2, "\n");
+    }
+    Signature {
+        text: Some(wrap(&text)),
         ..Signature::default()
     }
 }

@@ -2,8 +2,10 @@
 
 //! These load libclang (10 or later), which must be installed.
 
+mod comments;
 mod deprecated;
 mod elsewhere;
+mod from_macros;
 mod obj_c;
 mod obj_cpp;
 mod signature_links;

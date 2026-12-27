@@ -8,8 +8,8 @@
 mod obj_c;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -603,6 +603,8 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 seen: &mut seen,
                 marks: marks.clone(),
                 taken: RefCell::default(),
+                of_macros: RefCell::default(),
+                unplaced: OnceCell::new(),
                 labels: &labels,
                 openings: &mut openings,
                 scopes: Vec::new(),
@@ -1279,6 +1281,11 @@ struct Walker<'a> {
     marks: Marks,
     /// The comments read as a declaration's: where, and its name.
     taken: RefCell<Vec<((usize, usize), String)>>,
+    /// The comments of what macros declare: where they start, and the use of
+    /// the macro.
+    of_macros: RefCell<HashMap<usize, usize>>,
+    /// The comments of the functions [`unplaced`] finds, by their USR.
+    unplaced: OnceCell<HashMap<String, (usize, usize)>>,
     /// The sections and anchors in the comments of any header.
     labels: &'a RefCell<BTreeSet<String>>,
     openings: &'a mut Openings,
@@ -1413,19 +1420,105 @@ impl Walker<'_> {
     /// The comment of `entity` as written, and where it is in this file, if
     /// it is.
     fn raw_comment(&self, entity: &Entity) -> Option<(String, Option<(usize, usize)>)> {
+        let written = |range: (usize, usize)| {
+            let raw = self.source.get(range.0..range.1)?;
+            Some((raw.to_owned(), Some(range)))
+        };
+        if let Some(range) = self.above_macro(entity) {
+            return written(range);
+        }
         if let Some(raw) = entity.get_comment() {
             let range = self.comment_range(entity, &raw);
+            // libclang takes what is above a macro for the comment of the
+            // next declaration, if there is no `;` in between.
+            let of_macro = range.and_then(|r| self.of_macros.borrow().get(&r.0).copied());
+            let start = || Some(text::written(entity)?.get_start().get_expansion_location());
+            if of_macro.is_some_and(|at| start().is_some_and(|s| s.offset as usize != at)) {
+                return None;
+            }
             return Some((raw, range));
         }
         // libclang finds the comment by where the declaration starts, which
         // it does not know of a function with an `auto` parameter.
-        if entity.get_range().is_some() || !in_header(entity) {
+        if entity.get_range().is_some() {
             return None;
         }
-        let start = text::written(entity)?.get_start().get_file_location();
-        let range = text::comment_before(self.source, start.offset as usize)?;
-        let raw = self.source.get(range.0..range.1)?;
-        Some((raw.to_owned(), Some(range)))
+        let above = |declared: &Entity| {
+            let start = text::written(declared)?.get_start().get_file_location();
+            text::comment_before(self.source, start.offset as usize)
+        };
+        let own = Some(entity).filter(|e| in_header(e)).and_then(above);
+        // Nor does it know which others declare the same.
+        let range = own.or_else(|| {
+            let others = self.unplaced.get_or_init(|| {
+                let mut found = HashMap::new();
+                for other in unplaced(&entity.get_translation_unit().get_entity()) {
+                    if let (Some(usr), Some(range)) = (other.get_usr(), above(&other)) {
+                        found.entry(usr.0).or_insert(range);
+                    }
+                }
+                found
+            });
+            others.get(&entity.get_usr()?.0).copied()
+        })?;
+        written(range)
+    }
+
+    /// Where the comment above the use of a macro is that declares all of
+    /// `entity`, a function, variable, typedef, method or property. Without
+    /// one, what a macro declares is not documented.
+    fn above_macro(&self, entity: &Entity) -> Option<(usize, usize)> {
+        let is_one = matches!(
+            entity.get_kind(),
+            EntityKind::FunctionDecl
+                | EntityKind::FunctionTemplate
+                | EntityKind::Method
+                | EntityKind::Constructor
+                | EntityKind::Destructor
+                | EntityKind::ConversionFunction
+                | EntityKind::VarDecl
+                | EntityKind::FieldDecl
+                | EntityKind::TypedefDecl
+                | EntityKind::TypeAliasDecl
+                | EntityKind::ObjCInstanceMethodDecl
+                | EntityKind::ObjCClassMethodDecl
+                | EntityKind::ObjCPropertyDecl
+        );
+        if !is_one || in_header(entity) {
+            return None;
+        }
+        let name = entity.get_location()?;
+        let used = name.get_expansion_location();
+        let in_main = used
+            .file
+            .is_some_and(|f| f.get_offset_location(used.offset).is_in_main_file());
+        if !in_main || !text::in_macro(&name) {
+            return None;
+        }
+        // Another macro may start it.
+        let start = entity
+            .get_range()
+            .map(|r| r.get_start().get_expansion_location())
+            .filter(|start| start.file == used.file)
+            .map_or(used.offset, |start| start.offset.min(used.offset));
+        let range = text::comment_before(self.source, start as usize)?;
+        self.of_macros.borrow_mut().insert(range.0, start as usize);
+        Some(range)
+    }
+
+    /// Whether a macro declares `entity`, and the comment above documents it.
+    fn is_from_macro(&self, entity: &Entity) -> bool {
+        self.above_macro(entity).is_some()
+            && (self.comment(entity).is_some() || self.is_private(entity))
+    }
+
+    /// The signature of `entity`: as it is written, or as libclang prints
+    /// what a macro declares.
+    fn signature(&self, entity: &Entity, stop: Stop) -> Option<Signature> {
+        match self.above_macro(entity) {
+            Some(_) => Some(text::printed(entity)),
+            None => text::declaration(entity, stop, self.macros),
+        }
     }
 
     /// Whether `entity`'s comment makes it private.
@@ -1649,9 +1742,10 @@ impl Walker<'_> {
     }
 
     /// [`in_header`], and whether it is an enum that a macro declares in an
-    /// Objective-C header (`NS_ENUM`).
+    /// Objective-C header (`NS_ENUM`), or what a macro declares has a comment.
     fn in_header(&self, entity: &Entity) -> bool {
         in_header(entity)
+            || self.is_from_macro(entity)
             || self.obj_c
                 && entity.get_kind() == EntityKind::EnumDecl
                 && entity.get_location().is_some_and(|name| {
@@ -1897,7 +1991,7 @@ impl Walker<'_> {
         };
         let mut full = path.to_vec();
         full.push(name);
-        let sig = text::declaration(entity, Stop::Function, self.macros);
+        let sig = self.signature(entity, Stop::Function);
         // Methods, constructors, destructors and conversion functions are
         // functions to directives and roles.
         let construct =
@@ -1955,7 +2049,7 @@ impl Walker<'_> {
             _ if in_record => ItemKind::Field,
             _ => ItemKind::Variable,
         };
-        let sig = text::declaration(entity, Stop::Whole, self.macros).map(text::cut_signature);
+        let sig = self.signature(entity, Stop::Whole).map(text::cut_signature);
         // A constant is a variable to directives and roles.
         let construct = (kind == ItemKind::Constant).then(|| "variable".to_owned());
         let mut item = self.item(entity, kind, full, sig);
@@ -2024,7 +2118,7 @@ impl Walker<'_> {
         }
         let mut full = path.to_vec();
         full.push(name);
-        let sig = text::declaration(entity, Stop::Whole, self.macros);
+        let sig = self.signature(entity, Stop::Whole);
         let mut item = self.item(entity, ItemKind::TypeAlias, full, sig);
         item.ty = entity
             .get_typedef_underlying_type()
@@ -2090,6 +2184,24 @@ pub(crate) fn in_header(entity: &Entity) -> bool {
         .get_location()
         .is_some_and(|name| name.is_in_main_file())
         || entity.is_in_main_file()
+}
+
+/// The functions in the header's namespaces of which libclang does not know
+/// where they are written: those with an `auto` parameter.
+fn unplaced<'tu>(scope: &Entity<'tu>) -> Vec<Entity<'tu>> {
+    let mut out = Vec::new();
+    for child in scope.get_children() {
+        match child.get_kind() {
+            EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl => {
+                out.extend(unplaced(&child));
+            }
+            EntityKind::FunctionTemplate if child.get_range().is_none() && in_header(&child) => {
+                out.push(child);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The names of what `entity` is in, and its own.

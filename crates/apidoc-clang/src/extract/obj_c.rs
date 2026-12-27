@@ -157,6 +157,23 @@ pub(super) fn list_categories(headers: &mut [Item], private: bool) {
     }
 }
 
+/// The categories in the translation unit `root`, by their class.
+fn categories<'tu>(root: &Entity<'tu>) -> HashMap<String, Vec<Entity<'tu>>> {
+    let mut out: HashMap<String, Vec<Entity<'tu>>> = HashMap::new();
+    let all = root.get_children();
+    let is_one = |c: &Entity| c.get_kind() == EntityKind::ObjCCategoryDecl;
+    for category in all.into_iter().filter(is_one) {
+        let children = category.get_children();
+        let class = children
+            .iter()
+            .find(|c| c.get_kind() == EntityKind::ObjCClassRef);
+        if let Some(class) = class.and_then(Entity::get_name) {
+            out.entry(class).or_default().push(category);
+        }
+    }
+    out
+}
+
 /// The members a class, category or protocol takes from others, by name.
 type Before<'tu> = HashMap<String, Vec<Entity<'tu>>>;
 
@@ -204,12 +221,28 @@ fn bases<'tu>(
 }
 
 /// What the classes and protocols declare that `scope`, a class, category or
-/// protocol, takes from: classes first, then protocols, of each the nearest
-/// first.
-fn declared_before<'tu>(scope: &Entity<'tu>, files: &mut HashMap<PathBuf, String>) -> Before<'tu> {
+/// protocol, takes from: classes first, then protocols, then the `categories`
+/// of the classes and the protocols of these; of each the nearest first.
+fn declared_before<'tu>(
+    scope: &Entity<'tu>,
+    categories: &HashMap<String, Vec<Entity<'tu>>>,
+    files: &mut HashMap<PathBuf, String>,
+) -> Before<'tu> {
     let mut scopes = vec![*scope];
-    let mut seen = HashSet::new();
-    for are_protocols in [false, true] {
+    let mut seen = HashSet::from([scope.get_usr().map(|usr| usr.0)]);
+    for (are_protocols, with_categories) in [(false, false), (true, false), (true, true)] {
+        if with_categories {
+            let classes = scopes
+                .iter()
+                .filter(|s| s.get_kind() == EntityKind::ObjCInterfaceDecl);
+            let of = classes.filter_map(|class| categories.get(&class.get_name()?));
+            let of: Vec<_> = of.flatten().copied().collect();
+            let mut new = of.into_iter();
+            scopes.extend(
+                new.by_ref()
+                    .filter(|c| seen.insert(c.get_usr().map(|usr| usr.0))),
+            );
+        }
         let mut at = 0;
         while let Some(scope) = scopes.get(at).copied() {
             at += 1;
@@ -452,7 +485,10 @@ impl Walker<'_> {
         // Read for the first member without a comment.
         let mut before: Option<Before> = None;
         let mut out = Vec::new();
-        for child in children.iter().filter(|c| in_header(c)) {
+        for child in children {
+            if !(in_header(child) || self.is_from_macro(child)) {
+                continue;
+            }
             let Some((start, at)) = place(child) else {
                 continue;
             };
@@ -495,12 +531,17 @@ impl Walker<'_> {
             }
             let mut full = path.to_vec();
             full.push(name);
-            let signature = obj_c::signature(child, self.active, start);
+            let signature = match self.above_macro(child) {
+                Some(_) => Some(text::printed(child)),
+                None => obj_c::signature(child, self.active, start),
+            };
             let mut item = self.item(child, kind, full, signature);
             item.construct = Some(construct.to_owned());
             if item.docs.is_none() {
-                let before =
-                    before.get_or_insert_with(|| declared_before(scope, &mut HashMap::new()));
+                let before = before.get_or_insert_with(|| {
+                    let root = scope.get_translation_unit().get_entity();
+                    declared_before(scope, &categories(&root), &mut HashMap::new())
+                });
                 let same = before.get(item.name()).into_iter().flatten();
                 let same = same.filter(|m| m.get_kind() == child.get_kind());
                 self.inherit(&mut item, same.copied());
