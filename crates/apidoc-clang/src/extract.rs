@@ -589,6 +589,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
         let selectors = mode.has_obj_c().then(|| obj_c::selectors(&tu));
         let active = crate::obj_c::active(&source, &inactive);
         let macros = Macros::of(&tu);
+        let commented = macros.commented(&source);
         // Each of its languages has a header of its own, of one name.
         let mut parts = Vec::new();
         let mut comments = Vec::new();
@@ -603,6 +604,7 @@ pub(crate) fn extract(settings: &Settings, root: &Path, run: &Run) -> Result<Fou
                 seen: &mut seen,
                 marks: marks.clone(),
                 taken: RefCell::default(),
+                commented: commented.clone(),
                 of_macros: RefCell::default(),
                 unplaced: OnceCell::new(),
                 labels: &labels,
@@ -1281,11 +1283,13 @@ struct Walker<'a> {
     marks: Marks,
     /// The comments read as a declaration's: where, and its name.
     taken: RefCell<Vec<((usize, usize), String)>>,
+    /// The uses of macros with a doc comment above, and where that is.
+    commented: HashMap<usize, (usize, usize)>,
     /// The comments of what macros declare: where they start, and the use of
     /// the macro.
     of_macros: RefCell<HashMap<usize, usize>>,
     /// The comments of the functions [`unplaced`] finds, by their USR.
-    unplaced: OnceCell<HashMap<String, (usize, usize)>>,
+    unplaced: OnceCell<HashMap<String, Option<(usize, usize)>>>,
     /// The sections and anchors in the comments of any header.
     labels: &'a RefCell<BTreeSet<String>>,
     openings: &'a mut Openings,
@@ -1453,13 +1457,18 @@ impl Walker<'_> {
             let others = self.unplaced.get_or_init(|| {
                 let mut found = HashMap::new();
                 for other in unplaced(&entity.get_translation_unit().get_entity()) {
-                    if let (Some(usr), Some(range)) = (other.get_usr(), above(&other)) {
-                        found.entry(usr.0).or_insert(range);
+                    if let Some(usr) = other.get_usr() {
+                        let range = above(&other);
+                        // Those that differ in a concept have one USR.
+                        found
+                            .entry(usr.0)
+                            .and_modify(|range| *range = None)
+                            .or_insert(range);
                     }
                 }
                 found
             });
-            others.get(&entity.get_usr()?.0).copied()
+            others.get(&entity.get_usr()?.0).copied().flatten()
         })?;
         written(range)
     }
@@ -1468,6 +1477,10 @@ impl Walker<'_> {
     /// `entity`, a function, variable, typedef, method or property. Without
     /// one, what a macro declares is not documented.
     fn above_macro(&self, entity: &Entity) -> Option<(usize, usize)> {
+        // Asked of all that the header includes: the rest takes long.
+        if self.commented.is_empty() {
+            return None;
+        }
         let is_one = matches!(
             entity.get_kind(),
             EntityKind::FunctionDecl
@@ -1480,6 +1493,7 @@ impl Walker<'_> {
                 | EntityKind::FieldDecl
                 | EntityKind::TypedefDecl
                 | EntityKind::TypeAliasDecl
+                | EntityKind::TypeAliasTemplateDecl
                 | EntityKind::ObjCInstanceMethodDecl
                 | EntityKind::ObjCClassMethodDecl
                 | EntityKind::ObjCPropertyDecl
@@ -1488,6 +1502,9 @@ impl Walker<'_> {
             return None;
         }
         let name = entity.get_location()?;
+        if name.is_in_system_header() {
+            return None;
+        }
         let used = name.get_expansion_location();
         let in_main = used
             .file
@@ -1501,7 +1518,20 @@ impl Walker<'_> {
             .map(|r| r.get_start().get_expansion_location())
             .filter(|start| start.file == used.file)
             .map_or(used.offset, |start| start.offset.min(used.offset));
-        let range = text::comment_before(self.source, start as usize)?;
+        let range = *self.commented.get(&(start as usize))?;
+        // That of a struct or enum of the same name, or none, has members.
+        let declared = entity
+            .get_typedef_underlying_type()
+            .and_then(|t| t.get_declaration());
+        if declared.is_some_and(|d| {
+            let is_other = |name: &String| Some(name) != entity.get_name().as_ref();
+            let is_named = d
+                .get_name()
+                .is_some_and(|n| !n.contains('(') && is_other(&n));
+            !is_named && d.get_definition().is_some()
+        }) {
+            return None;
+        }
         self.of_macros.borrow_mut().insert(range.0, start as usize);
         Some(range)
     }
@@ -2186,8 +2216,8 @@ pub(crate) fn in_header(entity: &Entity) -> bool {
         || entity.is_in_main_file()
 }
 
-/// The functions in the header's namespaces of which libclang does not know
-/// where they are written: those with an `auto` parameter.
+/// The functions of which libclang does not know where they are written, those
+/// with an `auto` parameter, that the header defines outside of their class.
 fn unplaced<'tu>(scope: &Entity<'tu>) -> Vec<Entity<'tu>> {
     let mut out = Vec::new();
     for child in scope.get_children() {
@@ -2195,7 +2225,11 @@ fn unplaced<'tu>(scope: &Entity<'tu>) -> Vec<Entity<'tu>> {
             EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl => {
                 out.extend(unplaced(&child));
             }
-            EntityKind::FunctionTemplate if child.get_range().is_none() && in_header(&child) => {
+            EntityKind::FunctionTemplate
+                if in_header(&child)
+                    && child.get_range().is_none()
+                    && child.get_semantic_parent() != child.get_lexical_parent() =>
+            {
                 out.push(child);
             }
             _ => {}

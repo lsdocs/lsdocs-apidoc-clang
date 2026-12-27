@@ -7,7 +7,7 @@ use clang::{Entity, EntityKind, TranslationUnit};
 
 use crate::extract::in_header;
 use crate::obj_c::words;
-use crate::text::Piece;
+use crate::text::{Piece, comment_before};
 
 /// The words of an attribute that are in no brackets.
 const ATTRIBUTE: [&str; 3] = ["__attribute__", "__attribute", "__declspec"];
@@ -140,6 +140,8 @@ pub(crate) struct Macros {
     conditions: HashMap<String, Vec<String>>,
     /// Those that are an attribute that deprecates.
     deprecating: BTreeSet<String>,
+    /// Where the header uses one.
+    uses: Vec<usize>,
 }
 
 impl Macros {
@@ -147,6 +149,7 @@ impl Macros {
     pub fn of(tu: &TranslationUnit) -> Self {
         let mut defined = HashMap::new();
         let mut used = BTreeSet::new();
+        let mut uses = Vec::new();
         for entity in tu.get_entity().get_children() {
             match (entity.get_kind(), entity.get_name()) {
                 // The last one, if it is defined again.
@@ -155,11 +158,16 @@ impl Macros {
                 }
                 (EntityKind::MacroExpansion, Some(name)) if in_header(&entity) => {
                     used.insert(name);
+                    let at = entity.get_location().map(|l| l.get_expansion_location());
+                    uses.extend(at.map(|at| at.offset as usize));
                 }
                 _ => {}
             }
         }
-        let mut macros = Self::default();
+        let mut macros = Self {
+            uses,
+            ..Self::default()
+        };
         let mut next: Vec<String> = used.iter().cloned().collect();
         while let Some(name) = next.pop() {
             if let Some(entity) = defined.remove(&name) {
@@ -188,6 +196,14 @@ impl Macros {
             }
         }
         macros
+    }
+
+    /// The uses of macros in the header `source` with a doc comment above, and
+    /// where that is.
+    pub fn commented(&self, source: &str) -> HashMap<usize, (usize, usize)> {
+        let uses = self.uses.iter();
+        uses.filter_map(|&at| Some((at, comment_before(source, at)?)))
+            .collect()
     }
 
     /// What `word` stands for, if that writes `requires`, or else itself.

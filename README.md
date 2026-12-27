@@ -342,8 +342,9 @@ goes for an item with `\private`, and for the text from `\internal` to
   that tells of them: 10 does not.
 - Of what a macro of the project's own declares (`NAMED(add);`), functions, methods,
   variables and typedefs are documented if there is a doc comment above it, which is
-  that of each. Structs, classes and enums are not. The types in their signatures are no
-  links.
+  that of each. Structs, classes, enums and templates of variables are not. Their
+  signatures are printed by libclang, which leaves out some of what is written, such as
+  `inline`, and the types in them are no links.
 - The executable has no prebuilt release for Linux with musl: a
   static musl binary cannot load libclang (`cargo install` with a
   dynamically linked musl works).

@@ -70,3 +70,26 @@ fn a_method_has_the_comment_of_a_category() {
     assert_eq!(docs("Shape::both"), "Of its own category.");
     assert_eq!(docs("Shape::make"), "");
 }
+
+/// libclang takes functions that differ in the concept of an `auto` for one.
+#[test]
+fn a_comment_is_not_that_of_another_overload() {
+    let header = "\
+template <class T> concept C1 = sizeof(T) == 1;
+template <class T> concept C2 = sizeof(T) == 2;
+void a(C1 auto x);
+/// C2 one.
+void a(C2 auto x);
+struct S {
+  void m(C1 auto x);
+  void m(C2 auto x);
+};
+inline void S::m(C1 auto x) {}
+/// C2 one.
+inline void S::m(C2 auto x) {}
+";
+    let dir = Headers::new("comments-constrained", &[("a.hpp", header)]);
+    let found = dir.extract(json!({"paths": ["a.hpp"], "args": ["-std=c++20"]}));
+    assert_eq!(find(&found.items, "a").docs, None);
+    assert_eq!(find(&found.items, "S::m").docs, None);
+}
