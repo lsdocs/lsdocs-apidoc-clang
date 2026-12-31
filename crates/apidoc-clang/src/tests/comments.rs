@@ -187,7 +187,8 @@ struct Again : Same { void s() override; };
     assert_eq!(page.sources.len(), 1, "{page:?}");
     assert!(page.sources[0].ends_with("/inc/base.hpp"), "{page:?}");
     let placed = page.children[0].children();
-    let start = placed.iter().find_map(|node| match node {
+    let mut shown = placed.iter().flat_map(Node::descendants);
+    let start = shown.find_map(|node| match node {
         Node::Paragraph(p) => p.span.filter(|s| s.source == Some(0)),
         _ => None,
     });

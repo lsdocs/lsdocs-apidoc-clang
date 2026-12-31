@@ -153,6 +153,7 @@ mod macros;
 mod marks;
 mod obj_c;
 mod overloads;
+mod own_name;
 mod stand_in;
 #[cfg(test)]
 mod tests;
@@ -291,6 +292,11 @@ impl Language for Lang {
             Lang::ObjC => obj_c::kinds_in_name(name),
             _ => Vec::new(),
         }
+    }
+
+    fn signature_names(&self, item: &Item) -> Vec<[u32; 2]> {
+        let links = self.signature_links(item);
+        own_name::own_name(*self, item, &self.signature(item), &links)
     }
 
     /// A selector shows what it takes: `Shape.drawIn:at:`.

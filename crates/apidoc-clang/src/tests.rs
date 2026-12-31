@@ -9,6 +9,7 @@ mod elsewhere;
 mod from_macros;
 mod obj_c;
 mod obj_cpp;
+mod own_names;
 mod signature_links;
 mod templates;
 
